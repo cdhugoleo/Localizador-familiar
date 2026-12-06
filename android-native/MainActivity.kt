@@ -27,6 +27,11 @@ import java.util.concurrent.Executors
 
 class MainActivity : BridgeActivity() {
 
+    companion object {
+        private const val AUTH_ORIGIN =
+            "https://ais-pre-y6ha5w547iyflhosnn755w-940281188416.us-east1.run.app"
+    }
+
     private val httpExecutor = Executors.newCachedThreadPool()
 
     @Volatile
@@ -74,12 +79,39 @@ class MainActivity : BridgeActivity() {
         webView?.addJavascriptInterface(NativeBridge(), "SegurancaFamiliarAndroid")
 
         ensureRequiredPermissions()
+        handleAuthReturnIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAuthReturnIntent(intent)
     }
 
     override fun onDestroy() {
         stopAuthLoopbackServer()
         httpExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun handleAuthReturnIntent(incomingIntent: Intent?) {
+        val data = incomingIntent?.data ?: return
+        if (data.scheme != "com.segurancafamiliar.app" || data.host != "auth-return") return
+
+        val nonce = data.getQueryParameter("nonce") ?: ""
+        val idToken = data.getQueryParameter("idToken") ?: ""
+        val accessToken = data.getQueryParameter("accessToken") ?: ""
+        val expectedNonce = activeAuthNonce
+
+        if (expectedNonce.isBlank() || nonce != expectedNonce) return
+        if (idToken.isBlank() && accessToken.isBlank()) return
+
+        stopAuthLoopbackServer()
+        val payload = JSONObject().apply {
+            put("idToken", idToken)
+            put("accessToken", accessToken)
+        }.toString()
+        deliverNativeAuthPayload(payload)
     }
 
     private fun stopAuthLoopbackServer() {
@@ -110,14 +142,16 @@ class MainActivity : BridgeActivity() {
                     }
                 }
             } catch (_: Exception) {
-                // Socket closed cleanly after auth or timeout
+                // Socket closed cleanly after auth or deep link return
             }
         }.apply {
             isDaemon = true
             start()
         }
 
-        val authUrl = Uri.parse("http://localhost:$port/apk-auth.html?nonce=$nonce")
+        val authUrl = Uri.parse(
+            "$AUTH_ORIGIN/apk-auth.html?nonce=${Uri.encode(nonce)}&port=$port"
+        )
         runOnUiThread {
             val customTabStarted = runCatching {
                 CustomTabsIntent.Builder()
@@ -148,7 +182,6 @@ class MainActivity : BridgeActivity() {
             val output = client.getOutputStream()
 
             val headerBytes = ByteArrayOutputStream()
-            var prev = -1
             var crlfState = 0
             while (headerBytes.size() < 32_768) {
                 val b = input.read()
@@ -162,9 +195,7 @@ class MainActivity : BridgeActivity() {
                 } else {
                     crlfState = 0
                 }
-                prev = b
             }
-            if (prev == -2) return
 
             val headerText = headerBytes.toString("UTF-8")
             val lines = headerText.split("\r\n")
@@ -173,8 +204,21 @@ class MainActivity : BridgeActivity() {
             if (parts.size < 2) return
 
             val method = parts[0].uppercase()
-            val rawTarget = parts[1]
-            val reqPath = rawTarget.substringBefore("?").trimStart('/')
+            val reqPath = parts[1].substringBefore("?").trimStart('/')
+
+            if (method == "OPTIONS") {
+                val headers = (
+                    "HTTP/1.1 204 No Content\r\n" +
+                        "Access-Control-Allow-Origin: $AUTH_ORIGIN\r\n" +
+                        "Access-Control-Allow-Methods: POST, OPTIONS\r\n" +
+                        "Access-Control-Allow-Headers: Content-Type\r\n" +
+                        "Access-Control-Allow-Private-Network: true\r\n" +
+                        "Connection: close\r\n\r\n"
+                    ).toByteArray(Charsets.UTF_8)
+                output.write(headers)
+                output.flush()
+                return
+            }
 
             if (method == "POST" && reqPath == "apk-auth-complete") {
                 var contentLength = 0
@@ -196,41 +240,20 @@ class MainActivity : BridgeActivity() {
                 }
                 val bodyJson = String(bodyBytes, 0, readTotal, Charsets.UTF_8)
                 val parsed = runCatching { JSONObject(bodyJson) }.getOrNull()
-                if (parsed == null || parsed.optString("nonce") != expectedNonce) {
+                if (parsed == null || parsed.optString("nonce") != expectedNonce || activeAuthNonce != expectedNonce) {
                     writeHttpResponse(output, 403, "application/json; charset=utf-8", """{"ok":false}""".toByteArray())
                     return
                 }
 
                 writeHttpResponse(output, 200, "application/json; charset=utf-8", """{"ok":true}""".toByteArray())
-                deliverNativeAuthPayload(parsed.toString())
                 runCatching { server.close() }
                 authServerSocket = null
                 activeAuthNonce = ""
+                deliverNativeAuthPayload(parsed.toString())
                 return
             }
 
-            if (method != "GET") {
-                writeHttpResponse(output, 405, "text/plain; charset=utf-8", "Method Not Allowed".toByteArray())
-                return
-            }
-
-            val cleanPath = (if (reqPath.isBlank()) "apk-auth.html" else reqPath)
-                .replace("\\", "/")
-            if (cleanPath.contains("..")) {
-                writeHttpResponse(output, 403, "text/plain; charset=utf-8", "Forbidden".toByteArray())
-                return
-            }
-
-            val assetBytes = runCatching {
-                assets.open("public/$cleanPath").use { it.readBytes() }
-            }.getOrNull()
-
-            if (assetBytes == null) {
-                writeHttpResponse(output, 404, "text/plain; charset=utf-8", "Not Found".toByteArray())
-                return
-            }
-
-            writeHttpResponse(output, 200, guessMimeType(cleanPath), assetBytes)
+            writeHttpResponse(output, 404, "text/plain; charset=utf-8", "Not Found".toByteArray())
         }
     }
 
@@ -244,34 +267,20 @@ class MainActivity : BridgeActivity() {
             200 -> "OK"
             403 -> "Forbidden"
             404 -> "Not Found"
-            405 -> "Method Not Allowed"
             else -> "Error"
         }
         val headers = (
             "HTTP/1.1 $status $statusText\r\n" +
                 "Content-Type: $contentType\r\n" +
                 "Content-Length: ${body.size}\r\n" +
+                "Access-Control-Allow-Origin: $AUTH_ORIGIN\r\n" +
+                "Access-Control-Allow-Private-Network: true\r\n" +
                 "Cache-Control: no-store\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.UTF_8)
         output.write(headers)
         output.write(body)
         output.flush()
-    }
-
-    private fun guessMimeType(filePath: String): String {
-        return when {
-            filePath.endsWith(".html") -> "text/html; charset=utf-8"
-            filePath.endsWith(".js") || filePath.endsWith(".mjs") -> "application/javascript; charset=utf-8"
-            filePath.endsWith(".css") -> "text/css; charset=utf-8"
-            filePath.endsWith(".json") || filePath.endsWith(".webmanifest") -> "application/json; charset=utf-8"
-            filePath.endsWith(".svg") -> "image/svg+xml"
-            filePath.endsWith(".png") -> "image/png"
-            filePath.endsWith(".ico") -> "image/x-icon"
-            filePath.endsWith(".wav") -> "audio/wav"
-            filePath.endsWith(".woff2") -> "font/woff2"
-            else -> "application/octet-stream"
-        }
     }
 
     private fun deliverNativeAuthPayload(payloadJson: String) {

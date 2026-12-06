@@ -56,6 +56,7 @@ export default defineConfig(() => {
         },
         workbox: {
           importScripts: ['/sw-notifications.js'],
+          navigateFallbackDenylist: [/^\/apk-auth\.html/],
           skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,

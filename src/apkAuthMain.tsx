@@ -16,33 +16,86 @@ const tabAuth = getAuth(authApp);
 const provider = new GoogleAuthProvider();
 provider.setCustomParameters({ prompt: 'select_account' });
 
+const NONCE_KEY = 'sf_apk_auth_nonce';
+const PORT_KEY = 'sf_apk_auth_port';
+
 function ApkAuthPage() {
   const params = new URLSearchParams(window.location.search);
-  const nonce = params.get('nonce') || '';
+  const urlNonce = params.get('nonce') || '';
+  const urlPort = params.get('port') || '';
+
+  if (urlNonce) {
+    try {
+      window.sessionStorage.setItem(NONCE_KEY, urlNonce);
+    } catch {
+      // Ignore storage failures
+    }
+  }
+  if (urlPort) {
+    try {
+      window.sessionStorage.setItem(PORT_KEY, urlPort);
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  let savedNonce = urlNonce;
+  let savedPort = urlPort;
+  try {
+    if (!savedNonce) savedNonce = window.sessionStorage.getItem(NONCE_KEY) || '';
+    if (!savedPort) savedPort = window.sessionStorage.getItem(PORT_KEY) || '';
+  } catch {
+    // Ignore storage failures
+  }
+
+  const nonce = savedNonce;
+  const callbackPort = /^\d{2,5}$/.test(savedPort) ? savedPort : '';
 
   const [status, setStatus] = useState<'ready' | 'working' | 'done' | 'error'>(
     'working'
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [returnHref, setReturnHref] = useState('com.segurancafamiliar.app://auth-return');
   const submittedRef = useRef(false);
 
   const deliverCredentials = useCallback(
     async (idToken: string, accessToken: string) => {
       if (submittedRef.current) return;
       submittedRef.current = true;
+
+      const deepLink =
+        'com.segurancafamiliar.app://auth-return?' +
+        new URLSearchParams({
+          nonce,
+          idToken,
+          accessToken,
+        }).toString();
+
+      setReturnHref(deepLink);
       setStatus('done');
-      try {
-        await fetch('/apk-auth-complete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ nonce, idToken, accessToken }),
-        });
-      } catch {
-        // Best-effort POST; user can also tap return link
+
+      if (callbackPort) {
+        try {
+          await fetch(`http://localhost:${callbackPort}/apk-auth-complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nonce, idToken, accessToken }),
+          });
+        } catch {
+          // Deep link fallback carries the credentials directly to MainActivity.onNewIntent
+        }
       }
-      window.location.href = 'com.segurancafamiliar.app://auth-return';
+
+      try {
+        window.sessionStorage.removeItem(NONCE_KEY);
+        window.sessionStorage.removeItem(PORT_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+
+      window.location.href = deepLink;
     },
-    [nonce]
+    [nonce, callbackPort]
   );
 
   useEffect(() => {
@@ -151,7 +204,7 @@ function ApkAuthPage() {
               Conta conectada! Retornando ao aplicativo...
             </p>
             <a
-              href="com.segurancafamiliar.app://auth-return"
+              href={returnHref}
               className="inline-block w-full py-3 px-4 rounded-xl bg-emerald-700 text-white text-sm font-semibold"
             >
               Voltar ao Segurança Familiar

@@ -236,6 +236,7 @@ async function startServer() {
           const base = path.basename(filePath);
           if (
             base === 'index.html' ||
+            base === 'apk-auth.html' ||
             base === 'sw.js' ||
             base === 'sw-notifications.js' ||
             base === 'manifest.webmanifest'
