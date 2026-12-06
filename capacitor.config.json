@@ -1,0 +1,19 @@
+{
+  "appId": "com.segurancafamiliar.app",
+  "appName": "Segurança Familiar",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": [
+      "*.googleapis.com",
+      "*.gstatic.com",
+      "*.firebaseapp.com",
+      "accounts.google.com"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#F8FAFC"
+  }
+}

@@ -1,0 +1,518 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile and active family circle reference.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "circleId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "consentGrantedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "FamilyCircle": {
+      "title": "FamilyCircle",
+      "description": "A shared family circle containing member UIDs, device IDs, and safe zone IDs.",
+      "type": "object",
+      "properties": {
+        "circleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "inviteCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded list of up to 15 authenticated user UIDs."
+        },
+        "deviceIds": {
+          "type": "array",
+          "description": "Bounded list of up to 20 device document IDs in this circle."
+        },
+        "safeZoneIds": {
+          "type": "array",
+          "description": "Bounded list of up to 20 safe zone document IDs in this circle."
+        },
+        "mapUsageDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "mapUsageCount": {
+          "type": "number"
+        },
+        "mapQuotaHitDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["circleId", "name", "inviteCode", "ownerId", "memberUids", "deviceIds", "safeZoneIds", "createdAt", "updatedAt"]
+    },
+    "CircleInvite": {
+      "title": "CircleInvite",
+      "description": "Lookup index mapping a 6-character invite code to a FamilyCircle ID.",
+      "type": "object",
+      "properties": {
+        "inviteCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "circleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "circleName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["inviteCode", "circleId", "circleName", "ownerId", "createdAt"]
+    },
+    "FamilyDevice": {
+      "title": "FamilyDevice",
+      "description": "Tracked family member cell phone state and real-time coordinates.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "circleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "joinedWithCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "roleLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "deviceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "avatarColor": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "isSimulated": {
+          "type": "boolean"
+        },
+        "sharingEnabled": {
+          "type": "boolean"
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lng": {
+          "type": "number"
+        },
+        "accuracy": {
+          "type": "number"
+        },
+        "batteryLevel": {
+          "type": "number"
+        },
+        "isCharging": {
+          "type": "boolean"
+        },
+        "speedKmh": {
+          "type": "number"
+        },
+        "movementState": {
+          "type": "string",
+          "enum": ["moving", "stationary", "paused"]
+        },
+        "addressLabel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 140
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deviceId",
+        "circleId",
+        "ownerUid",
+        "joinedWithCode",
+        "displayName",
+        "roleLabel",
+        "deviceName",
+        "avatarColor",
+        "isSimulated",
+        "sharingEnabled",
+        "lat",
+        "lng",
+        "accuracy",
+        "batteryLevel",
+        "isCharging",
+        "speedKmh",
+        "movementState",
+        "addressLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SafeZone": {
+      "title": "SafeZone",
+      "description": "Geofence safe zone configured by family circle members.",
+      "type": "object",
+      "properties": {
+        "zoneId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "circleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "category": {
+          "type": "string",
+          "enum": ["home", "school", "work", "other"]
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lng": {
+          "type": "number"
+        },
+        "radiusMeters": {
+          "type": "number"
+        },
+        "color": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "zoneId",
+        "circleId",
+        "createdByUid",
+        "name",
+        "category",
+        "lat",
+        "lng",
+        "radiusMeters",
+        "color",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FamilyCheckIn": {
+      "title": "FamilyCheckIn",
+      "description": "Timestamped family check-in or attention ping event.",
+      "type": "object",
+      "properties": {
+        "checkInId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "circleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "deviceName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "type": {
+          "type": "string",
+          "enum": ["checkin", "attention", "zone_entry", "location_request"]
+        },
+        "targetDeviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lng": {
+          "type": "number"
+        },
+        "circleMemberUids": {
+          "type": "array",
+          "description": "Bounded list of up to 15 member UIDs authorized to read this event."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "acknowledgedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "acknowledgedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 50
+        },
+        "acknowledgedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "checkInId",
+        "circleId",
+        "authorUid",
+        "deviceId",
+        "memberName",
+        "deviceName",
+        "type",
+        "message",
+        "lat",
+        "lng",
+        "circleMemberUids",
+        "createdAt"
+      ]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Web Push subscription credentials for delivering background notifications to a circle device.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "circleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "endpoint": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 1024
+        },
+        "p256dh": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 256
+        },
+        "auth": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "deviceId",
+        "circleId",
+        "ownerUid",
+        "endpoint",
+        "p256dh",
+        "auth",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles with email PII strictly isolated to owner."
+    },
+    "/circles/{circleId}": {
+      "schema": { "$ref": "#/entities/FamilyCircle" },
+      "description": "Family circles containing bounded memberUids, deviceIds, and safeZoneIds."
+    },
+    "/circleInvites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/CircleInvite" },
+      "description": "Invite code lookup documents for joining a family circle."
+    },
+    "/circles/{circleId}/members/{deviceId}": {
+      "schema": { "$ref": "#/entities/FamilyDevice" },
+      "description": "Tracked family phone devices with real-time coordinates and telemetry."
+    },
+    "/circles/{circleId}/safeZones/{zoneId}": {
+      "schema": { "$ref": "#/entities/SafeZone" },
+      "description": "Geofence safe zones belonging to a family circle."
+    },
+    "/circles/{circleId}/checkIns/{checkInId}": {
+      "schema": { "$ref": "#/entities/FamilyCheckIn" },
+      "description": "Check-in and attention event history for a family circle."
+    },
+    "/circles/{circleId}/pushSubscriptions/{deviceId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "Web Push subscriptions for background SOS and check-in notifications."
+    }
+  }
+}

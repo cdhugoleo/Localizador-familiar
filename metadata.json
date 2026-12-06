@@ -1,0 +1,10 @@
+{
+  "name": "Ponto Familiar",
+  "description": "Aplicativo de rastreamento de telefones celulares de familiares em tempo real com mapa interativo, zonas seguras, rotas e consentimento explícito de localização.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

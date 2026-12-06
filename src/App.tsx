@@ -1,0 +1,2436 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { APIProvider } from '@vis.gl/react-google-maps';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  onIdTokenChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  User,
+} from 'firebase/auth';
+import firebaseConfig from '../firebase-applet-config.json';
+import {
+  collection,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  AlertTriangle,
+  Bell,
+  BellOff,
+  CheckCircle2,
+  Clock,
+  LocateFixed,
+  Lock,
+  Map as MapIcon,
+  MapPin,
+  Menu,
+  Navigation,
+  Shield,
+  Smartphone,
+  X,
+} from 'lucide-react';
+import { AuthOnboarding } from './components/AuthOnboarding';
+import { CheckInFeed } from './components/CheckInFeed';
+import { DeviceListPanel } from './components/DeviceListPanel';
+import { FamilyMap } from './components/FamilyMap';
+import {
+  MapErrorBoundary,
+  MapFallbackView,
+} from './components/MapFallbackAndBoundary';
+import { MapStandbyView } from './components/MapStandbyView';
+import { NotificationGuideModal } from './components/NotificationGuideModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PrivacyConsentPanel } from './components/PrivacyConsentPanel';
+import { SafeZoneManager } from './components/SafeZoneManager';
+import { useTheme } from './hooks/useTheme';
+import {
+  initAudioUnlockListener,
+  playCheckInChime,
+  startContinuousDistressSound,
+  stopContinuousDistressSound,
+} from './lib/distressAudio';
+import {
+  clearDistressNotification,
+  getNotificationPermission,
+  type NotifPermissionState,
+  requestNotificationPermission,
+  showCheckInNotification,
+  showLocationRequestNotification,
+  showUrgentDistressNotification,
+} from './lib/notifications';
+import {
+  isRunningInsideNativeAndroidApk,
+  refreshNativeAndroidAuthToken,
+  startNativeDistressAlarm,
+  subscribeNativeLocationUpdates,
+  syncNativeBackgroundLocation,
+} from './lib/nativeAndroidBridge';
+import { registerDeviceWebPush } from './lib/webPushClient';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './lib/firebase';
+import {
+  calculateDistanceMeters,
+  formatCoords,
+  formatRelativeTime,
+  type GeoFixResult,
+  getBestCurrentPosition,
+  getMatchingSafeZones,
+} from './lib/geo';
+import {
+  getMapsQuotaDateKey,
+  markLocalMapQuotaReached,
+  recordLocalMapLoad,
+} from './lib/mapUsage';
+import {
+  acknowledgeDistressAlert,
+  createFamilyCheckIn,
+  ensureUserProfile,
+  leaveFamilyCircle,
+  recordCircleMapLoad,
+  recordCircleMapQuotaHit,
+  recordLocationConsent,
+  updateDeviceTelemetry,
+} from './services/familyService';
+import type {
+  FamilyCheckIn,
+  FamilyCircle,
+  FamilyDevice,
+  LatLngLiteral,
+  SafeZone,
+  UserProfile,
+} from './types/family';
+
+type SidebarTab = 'devices' | 'zones' | 'history' | 'privacy';
+
+const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
+const ALERT_WINDOW_MS = 15 * 60 * 1000;
+const CHECKIN_NOTIFY_WINDOW_MS = 5 * 60 * 1000;
+
+export default function App() {
+  const [quotaExceeded, setQuotaExceeded] = useState(() =>
+    Boolean(
+      (window as unknown as { __gmpQuotaExceeded?: boolean }).__gmpQuotaExceeded
+    )
+  );
+  const [mapRenderFailed, setMapRenderFailed] = useState(false);
+  const [mapRetryKey, setMapRetryKey] = useState(0);
+  const [mapOpened, setMapOpened] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [circle, setCircle] = useState<FamilyCircle | null>(null);
+  const [devicesMap, setDevicesMap] = useState<Record<string, FamilyDevice>>({});
+  const [zonesMap, setZonesMap] = useState<Record<string, SafeZone>>({});
+  const [checkIns, setCheckIns] = useState<FamilyCheckIn[]>([]);
+
+  const [activeTab, setActiveTab] = useState<SidebarTab>('devices');
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(true);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [focusTarget, setFocusTarget] = useState<LatLngLiteral | null>(null);
+  const [routeTargetDevice, setRouteTargetDevice] =
+    useState<FamilyDevice | null>(null);
+
+  // Safe zone creation state shared with map
+  const [mapPickingMode, setMapPickingMode] = useState(false);
+  const [draftZoneCoords, setDraftZoneCoords] = useState<LatLngLiteral | null>(
+    null
+  );
+  const [draftZoneRadius, setDraftZoneRadius] = useState(250);
+
+  // Real browser Geolocation + Battery state
+  const [currentCoords, setCurrentCoords] = useState<LatLngLiteral | null>(null);
+  const [gpsError, setGpsError] = useState<string | null>(null);
+  const [sharingEnabled, setSharingEnabled] = useState(true);
+  const [quickCheckInBusy, setQuickCheckInBusy] = useState(false);
+  const [syncingLocation, setSyncingLocation] = useState(false);
+  const [keepScreenAwake, setKeepScreenAwake] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('seguranca_familiar_wake_lock') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const wakeLockSupported =
+    typeof navigator !== 'undefined' && 'wakeLock' in navigator;
+
+  const { theme, setTheme } = useTheme();
+
+  const [leavingCircle, setLeavingCircle] = useState(false);
+
+  // Pedido de Socorro instant dispatch & global acknowledgment state
+  const [distressSending, setDistressSending] = useState(false);
+  const [acknowledging, setAcknowledging] = useState(false);
+  const [distressError, setDistressError] = useState<string | null>(null);
+  const [distressSentBanner, setDistressSentBanner] = useState<string | null>(
+    null
+  );
+  const [requestingLocTargetId, setRequestingLocTargetId] = useState<
+    string | null
+  >(null);
+  const [locationReqBanner, setLocationReqBanner] = useState<string | null>(
+    null
+  );
+
+  // System notifications & discrete check-in toast
+  const [notifPermission, setNotifPermission] = useState<NotifPermissionState>(
+    () => getNotificationPermission()
+  );
+  const [notifPromptDismissed, setNotifPromptDismissed] = useState(false);
+  const [notifGuideOpen, setNotifGuideOpen] = useState(false);
+  const [notifGuideFeedback, setNotifGuideFeedback] = useState<string | null>(
+    null
+  );
+  const [latestCheckInNotice, setLatestCheckInNotice] =
+    useState<FamilyCheckIn | null>(null);
+
+  const lastPushRef = useRef<{ at: number; lat: number; lng: number } | null>(
+    null
+  );
+  const geoFixInFlightRef = useRef<Promise<GeoFixResult | null> | null>(null);
+  const latestWatchFixRef = useRef<{
+    coords: LatLngLiteral;
+    accuracy: number;
+    speedKmh: number;
+    at: number;
+  } | null>(null);
+  const pendingNotifActionRef = useRef<{
+    action: string;
+    data: {
+      checkInId?: string;
+      deviceId?: string;
+      lat?: number;
+      lng?: number;
+    };
+  } | null>(null);
+  const lastZoneIdsRef = useRef<string[]>([]);
+  const circleRef = useRef<FamilyCircle | null>(null);
+  const myDeviceRef = useRef<FamilyDevice | null>(null);
+  const safeZonesRef = useRef<SafeZone[]>([]);
+  const userRef = useRef<User | null>(null);
+  const sharingEnabledRef = useRef(true);
+  const respondedLocationReqIdsRef = useRef<Set<string>>(new Set());
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const eventsInitializedRef = useRef(false);
+  const checkInNoticeTimerRef = useRef<number | null>(null);
+  const locationReqTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return initAudioUnlockListener();
+  }, []);
+
+  useEffect(() => {
+    const syncPermission = () => {
+      const next = getNotificationPermission();
+      setNotifPermission((prev) => {
+        if (prev !== next && next !== 'granted') {
+          setNotifPromptDismissed(false);
+        }
+        return next;
+      });
+    };
+    window.addEventListener('focus', syncPermission);
+    document.addEventListener('visibilitychange', syncPermission);
+    return () => {
+      window.removeEventListener('focus', syncPermission);
+      document.removeEventListener('visibilitychange', syncPermission);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (
+      !authReady ||
+      !user ||
+      !circle?.circleId ||
+      notifPermission !== 'granted'
+    ) {
+      return;
+    }
+    void registerDeviceWebPush({
+      user,
+      circleId: circle.circleId,
+      deviceId: user.uid,
+    });
+  }, [authReady, user, circle?.circleId, notifPermission]);
+
+  useEffect(() => {
+    return () => {
+      if (checkInNoticeTimerRef.current !== null) {
+        window.clearTimeout(checkInNoticeTimerRef.current);
+      }
+      if (locationReqTimerRef.current !== null) {
+        window.clearTimeout(locationReqTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onQuota = () => {
+      setQuotaExceeded(true);
+      markLocalMapQuotaReached();
+      if (circleRef.current) {
+        void recordCircleMapQuotaHit(circleRef.current, getMapsQuotaDateKey());
+      }
+    };
+    window.addEventListener('gmp-quota-exceeded', onQuota);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
+  }, []);
+
+  useEffect(() => {
+    if (!quotaExceeded) return;
+    markLocalMapQuotaReached();
+    if (circle) {
+      const todayKey = getMapsQuotaDateKey();
+      if (circle.mapQuotaHitDate !== todayKey) {
+        void recordCircleMapQuotaHit(circle, todayKey);
+      }
+    }
+  }, [quotaExceeded, circle]);
+
+  useEffect(() => {
+    void getRedirectResult(auth).catch(() => {});
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      if (nextUser) {
+        try {
+          const profile = await ensureUserProfile(nextUser);
+          setUserProfile(profile);
+        } catch (err) {
+          console.error(err);
+        }
+      } else {
+        setUserProfile(null);
+        setCircle(null);
+        setDevicesMap({});
+        setZonesMap({});
+        setCheckIns([]);
+      }
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  // Subscribe to user profile
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const path = `users/${user.uid}`;
+    return onSnapshot(
+      doc(db, 'users', user.uid),
+      (snap) => {
+        if (snap.exists()) {
+          setUserProfile(snap.data() as UserProfile);
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, path);
+      }
+    );
+  }, [authReady, user]);
+
+  const activeCircleId = leavingCircle ? '' : (userProfile?.circleId || '');
+
+  // Subscribe to circle document
+  useEffect(() => {
+    if (!authReady || !user || !activeCircleId) {
+      setCircle(null);
+      return;
+    }
+    const path = `circles/${activeCircleId}`;
+    return onSnapshot(
+      doc(db, 'circles', activeCircleId),
+      (snap) => {
+        if (snap.exists()) {
+          setCircle(snap.data() as FamilyCircle);
+        } else {
+          setCircle(null);
+          // Clear stale circleId reference on user profile if circle was deleted
+          void updateDoc(doc(db, 'users', user.uid), {
+            circleId: '',
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, path);
+      }
+    );
+  }, [authReady, user, activeCircleId]);
+
+  const deviceIdsKey = circle?.deviceIds?.join(',') ?? '';
+  const safeZoneIdsKey = circle?.safeZoneIds?.join(',') ?? '';
+
+  // Subscribe to each device doc in circle.deviceIds
+  useEffect(() => {
+    if (!authReady || !user || !circle || !deviceIdsKey) {
+      setDevicesMap({});
+      return;
+    }
+    const ids = deviceIdsKey.split(',').filter(Boolean);
+    setDevicesMap((prev) => {
+      const next: Record<string, FamilyDevice> = {};
+      ids.forEach((id) => {
+        if (prev[id]) next[id] = prev[id];
+      });
+      return next;
+    });
+
+    const unsubs = ids.map((deviceId) => {
+      const path = `circles/${circle.circleId}/members/${deviceId}`;
+      return onSnapshot(
+        doc(db, 'circles', circle.circleId, 'members', deviceId),
+        (snap) => {
+          if (snap.exists()) {
+            const dev = snap.data() as FamilyDevice;
+            setDevicesMap((prev) => ({ ...prev, [deviceId]: dev }));
+          }
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, path);
+        }
+      );
+    });
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [authReady, user, circle?.circleId, deviceIdsKey]);
+
+  // Subscribe to each safeZone doc in circle.safeZoneIds
+  useEffect(() => {
+    if (!authReady || !user || !circle || !safeZoneIdsKey) {
+      setZonesMap({});
+      return;
+    }
+    const ids = safeZoneIdsKey.split(',').filter(Boolean);
+    setZonesMap((prev) => {
+      const next: Record<string, SafeZone> = {};
+      ids.forEach((id) => {
+        if (prev[id]) next[id] = prev[id];
+      });
+      return next;
+    });
+
+    const unsubs = ids.map((zoneId) => {
+      const path = `circles/${circle.circleId}/safeZones/${zoneId}`;
+      return onSnapshot(
+        doc(db, 'circles', circle.circleId, 'safeZones', zoneId),
+        (snap) => {
+          if (snap.exists()) {
+            const z = snap.data() as SafeZone;
+            setZonesMap((prev) => ({ ...prev, [zoneId]: z }));
+          }
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.GET, path);
+        }
+      );
+    });
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [authReady, user, circle?.circleId, safeZoneIdsKey]);
+
+  // Subscribe to check-ins using secure list query (Pillar 8)
+  useEffect(() => {
+    seenEventIdsRef.current = new Set();
+    eventsInitializedRef.current = false;
+    if (!authReady || !user || !circle) {
+      setCheckIns([]);
+      setLatestCheckInNotice(null);
+      return;
+    }
+    const path = `circles/${circle.circleId}/checkIns`;
+    const q = query(
+      collection(db, 'circles', circle.circleId, 'checkIns'),
+      where('circleMemberUids', 'array-contains', user.uid),
+      limit(50)
+    );
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const list = snapshot.docs.map((d) => d.data() as FamilyCheckIn);
+        list.sort((a, b) => {
+          const tA = a.createdAt?.toMillis?.() ?? Date.now();
+          const tB = b.createdAt?.toMillis?.() ?? Date.now();
+          return tB - tA;
+        });
+        setCheckIns(list);
+
+        if (!eventsInitializedRef.current) {
+          list.forEach((item) => seenEventIdsRef.current.add(item.checkInId));
+          eventsInitializedRef.current = true;
+          const initNow = Date.now();
+          const myId = myDeviceRef.current?.deviceId || user.uid;
+          const pendingReq = list.find(
+            (item) =>
+              item.authorUid !== user.uid &&
+              item.type === 'location_request' &&
+              !item.acknowledgedAt &&
+              (!item.targetDeviceId || item.targetDeviceId === myId) &&
+              (!item.createdAt?.toMillis ||
+                initNow - item.createdAt.toMillis() < CHECKIN_NOTIFY_WINDOW_MS)
+          );
+          if (
+            pendingReq &&
+            sharingEnabledRef.current &&
+            !respondedLocationReqIdsRef.current.has(pendingReq.checkInId)
+          ) {
+            void respondToLocationRequest(
+              pendingReq.checkInId,
+              pendingReq.targetDeviceId,
+              false
+            );
+          }
+          return;
+        }
+
+        const incoming = list.filter(
+          (item) => !seenEventIdsRef.current.has(item.checkInId)
+        );
+        incoming.forEach((item) => seenEventIdsRef.current.add(item.checkInId));
+
+        const fromOthers = incoming.filter(
+          (item) => item.authorUid !== user.uid
+        );
+        if (fromOthers.length === 0) return;
+
+        const now = Date.now();
+        const urgentIncoming = fromOthers.filter(
+          (item) =>
+            item.type === 'attention' &&
+            !item.acknowledgedAt &&
+            (!item.createdAt?.toMillis ||
+              now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
+        );
+
+        const checkInIncoming = fromOthers.filter(
+          (item) =>
+            (item.type === 'checkin' || item.type === 'zone_entry') &&
+            (!item.createdAt?.toMillis ||
+              now - item.createdAt.toMillis() < CHECKIN_NOTIFY_WINDOW_MS)
+        );
+
+        const myId = myDeviceRef.current?.deviceId || user.uid;
+        const locationReqIncoming = fromOthers.filter(
+          (item) =>
+            item.type === 'location_request' &&
+            !item.acknowledgedAt &&
+            (!item.targetDeviceId || item.targetDeviceId === myId) &&
+            (!item.createdAt?.toMillis ||
+              now - item.createdAt.toMillis() < CHECKIN_NOTIFY_WINDOW_MS)
+        );
+
+        if (urgentIncoming.length > 0) {
+          const latest = urgentIncoming[0];
+          setFocusTarget({ lat: latest.lat, lng: latest.lng });
+          setSelectedDeviceId(latest.deviceId);
+          setMobileDrawerOpen(false);
+          try {
+            window.focus();
+          } catch {
+            // Ignore window focus restrictions
+          }
+          void showUrgentDistressNotification(latest, () => {
+            setFocusTarget({ lat: latest.lat, lng: latest.lng });
+            setSelectedDeviceId(latest.deviceId);
+            setMobileDrawerOpen(false);
+          });
+        }
+
+        if (checkInIncoming.length > 0) {
+          const latestCheckIn = checkInIncoming[0];
+          setLatestCheckInNotice(latestCheckIn);
+          if (checkInNoticeTimerRef.current !== null) {
+            window.clearTimeout(checkInNoticeTimerRef.current);
+          }
+          checkInNoticeTimerRef.current = window.setTimeout(
+            () => {
+              setLatestCheckInNotice(null);
+              checkInNoticeTimerRef.current = null;
+            },
+            getNotificationPermission() === 'granted' ? 6500 : 11000
+          );
+
+          const hasOtherActiveUrgent = list.some(
+            (item) =>
+              item.authorUid !== user.uid &&
+              item.type === 'attention' &&
+              !item.acknowledgedAt &&
+              (!item.createdAt?.toMillis ||
+                now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
+          );
+          if (!hasOtherActiveUrgent) {
+            playCheckInChime();
+          }
+          void showCheckInNotification(latestCheckIn, () => {
+            setFocusTarget({ lat: latestCheckIn.lat, lng: latestCheckIn.lng });
+            setSelectedDeviceId(latestCheckIn.deviceId);
+            setMobileDrawerOpen(false);
+          });
+        }
+
+        if (locationReqIncoming.length > 0) {
+          const latestReq = locationReqIncoming[0];
+          const hasOtherActiveUrgent = list.some(
+            (item) =>
+              item.authorUid !== user.uid &&
+              item.type === 'attention' &&
+              !item.acknowledgedAt &&
+              (!item.createdAt?.toMillis ||
+                now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
+          );
+          if (!hasOtherActiveUrgent) {
+            playCheckInChime();
+          }
+          void showLocationRequestNotification(latestReq, () => {
+            void respondToLocationRequest(
+              latestReq.checkInId,
+              latestReq.targetDeviceId,
+              true
+            );
+          });
+          if (
+            sharingEnabledRef.current &&
+            !respondedLocationReqIdsRef.current.has(latestReq.checkInId)
+          ) {
+            void respondToLocationRequest(
+              latestReq.checkInId,
+              latestReq.targetDeviceId,
+              false
+            );
+            showLocationReqNotice(
+              `${latestReq.memberName} solicitou sua posição — GPS atualizado agora.`
+            );
+          } else if (!sharingEnabledRef.current) {
+            showLocationReqNotice(
+              `${latestReq.memberName} solicitou sua posição agora (compartilhamento pausado).`
+            );
+          }
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    );
+  }, [authReady, user, circle?.circleId]);
+
+  const devices = useMemo(() => Object.values(devicesMap), [devicesMap]);
+  const safeZones = useMemo(() => Object.values(zonesMap), [zonesMap]);
+
+  const myDevice = useMemo(
+    () => (user ? devicesMap[user.uid] ?? null : null),
+    [devicesMap, user]
+  );
+
+  // Sync Firebase ID token and circle config with native Android APK Foreground Service
+  useEffect(() => {
+    const syncNativeService = async (activeUser: User | null) => {
+      if (
+        !activeUser ||
+        leavingCircle ||
+        !sharingEnabled ||
+        !circle?.circleId ||
+        !myDevice?.deviceId
+      ) {
+        syncNativeBackgroundLocation(false, null);
+        return;
+      }
+      try {
+        const idToken = await activeUser.getIdToken();
+        syncNativeBackgroundLocation(true, {
+          circleId: circle.circleId,
+          deviceId: myDevice.deviceId,
+          uid: activeUser.uid,
+          memberName: myDevice.displayName || activeUser.displayName || 'Familiar',
+          deviceName: myDevice.deviceName || 'Celular',
+          projectId: firebaseConfig.projectId,
+          databaseId: firebaseConfig.firestoreDatabaseId,
+          apiKey: firebaseConfig.apiKey,
+          idToken,
+          refreshToken: activeUser.refreshToken || '',
+          intervalMs: 60_000,
+        });
+      } catch {
+        // Ignore token fetch errors while offline
+      }
+    };
+
+    void syncNativeService(user);
+
+    const unsubToken = onIdTokenChanged(auth, (tokenUser) => {
+      if (!tokenUser) {
+        syncNativeBackgroundLocation(false, null);
+        return;
+      }
+      void tokenUser
+        .getIdToken()
+        .then((token) => {
+          refreshNativeAndroidAuthToken(token);
+        })
+        .catch(() => {});
+    });
+
+    const unsubNativeLoc = subscribeNativeLocationUpdates((fix) => {
+      setCurrentCoords(fix.coords);
+    });
+
+    return () => {
+      unsubToken();
+      unsubNativeLoc();
+    };
+  }, [
+    user,
+    leavingCircle,
+    sharingEnabled,
+    circle?.circleId,
+    myDevice?.deviceId,
+    myDevice?.displayName,
+    myDevice?.deviceName,
+  ]);
+
+  const activeAlerts = useMemo(() => {
+    const now = Date.now();
+    return checkIns.filter((item) => {
+      if (item.type !== 'attention') return false;
+      if (item.acknowledgedAt) return false;
+      const ms = item.createdAt?.toMillis?.();
+      if (!ms) return true;
+      return now - ms < ALERT_WINDOW_MS;
+    });
+  }, [checkIns]);
+
+  const incomingAlertsFromOthers = useMemo(
+    () =>
+      user ? activeAlerts.filter((item) => item.authorUid !== user.uid) : [],
+    [activeAlerts, user]
+  );
+
+  const myActiveAlerts = useMemo(
+    () =>
+      user ? activeAlerts.filter((item) => item.authorUid === user.uid) : [],
+    [activeAlerts, user]
+  );
+
+  // Continuous alert sound & urgent tab title fallback for receiving members
+  useEffect(() => {
+    const defaultTitle = 'Segurança Familiar — Localização Segura em Família';
+    if (incomingAlertsFromOthers.length > 0) {
+      const top = incomingAlertsFromOthers[0];
+      startContinuousDistressSound();
+      startNativeDistressAlarm({
+        checkInId: top.checkInId,
+        memberName: top.memberName,
+        deviceName: top.deviceName,
+        message: top.message,
+        lat: top.lat,
+        lng: top.lng,
+      });
+      let urgentPhase = true;
+      const updateTitle = () => {
+        document.title = urgentPhase
+          ? `SOCORRO! ${top.memberName} — Segurança Familiar`
+          : defaultTitle;
+        urgentPhase = !urgentPhase;
+      };
+      updateTitle();
+      const titleTimer = window.setInterval(updateTitle, 1200);
+      return () => {
+        window.clearInterval(titleTimer);
+        document.title = defaultTitle;
+        stopContinuousDistressSound();
+      };
+    }
+
+    document.title = defaultTitle;
+    stopContinuousDistressSound();
+    void clearDistressNotification();
+    return () => {
+      stopContinuousDistressSound();
+    };
+  }, [incomingAlertsFromOthers]);
+
+  const alertDeviceIds = useMemo(
+    () => new Set(activeAlerts.map((a) => a.deviceId)),
+    [activeAlerts]
+  );
+
+  const recipientCount = useMemo(
+    () => devices.filter((d) => d.deviceId !== myDevice?.deviceId).length,
+    [devices, myDevice?.deviceId]
+  );
+
+  const pendingLocationRequestForMe = useMemo(() => {
+    if (!user || sharingEnabled) return null;
+    const now = Date.now();
+    const myId = myDevice?.deviceId || user.uid;
+    return (
+      checkIns.find((item) => {
+        if (item.type !== 'location_request') return false;
+        if (item.authorUid === user.uid || item.acknowledgedAt) return false;
+        if (item.targetDeviceId && item.targetDeviceId !== myId) return false;
+        const ms = item.createdAt?.toMillis?.();
+        return !ms || now - ms < CHECKIN_NOTIFY_WINDOW_MS;
+      }) ?? null
+    );
+  }, [checkIns, user, myDevice?.deviceId, sharingEnabled]);
+
+  useEffect(() => {
+    circleRef.current = circle;
+    myDeviceRef.current = myDevice;
+    safeZonesRef.current = safeZones;
+    userRef.current = user;
+    sharingEnabledRef.current = sharingEnabled;
+  });
+
+  // Handle Service Worker notification clicks / push wakes / URL params once circle AND myDevice are ready
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const notifAction = params.get('notifAction');
+    if (notifAction) {
+      const latVal = Number(params.get('lat'));
+      const lngVal = Number(params.get('lng'));
+      pendingNotifActionRef.current = {
+        action: notifAction,
+        data: {
+          checkInId: params.get('checkInId') || undefined,
+          deviceId: params.get('deviceId') || undefined,
+          lat: Number.isFinite(latVal) ? latVal : undefined,
+          lng: Number.isFinite(lngVal) ? lngVal : undefined,
+        },
+      };
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
+  useEffect(() => {
+    const applyNotificationAction = (
+      action: string,
+      data?: {
+        checkInId?: string;
+        deviceId?: string;
+        lat?: number;
+        lng?: number;
+      }
+    ) => {
+      if (action === 'share-location') {
+        void respondToLocationRequest(
+          data?.checkInId,
+          myDeviceRef.current?.deviceId || userRef.current?.uid,
+          true
+        );
+        return;
+      }
+
+      if (data && typeof data.lat === 'number' && typeof data.lng === 'number') {
+        setFocusTarget({ lat: data.lat, lng: data.lng });
+      }
+      if (data?.deviceId) {
+        setSelectedDeviceId(data.deviceId);
+      }
+      setMapOpened(true);
+      setMobileDrawerOpen(false);
+
+      if (
+        action === 'acknowledge' &&
+        data?.checkInId &&
+        userRef.current &&
+        circleRef.current
+      ) {
+        const responderName =
+          myDeviceRef.current?.displayName ||
+          userRef.current.displayName ||
+          'Familiar';
+        void acknowledgeDistressAlert({
+          circleId: circleRef.current.circleId,
+          checkInId: data.checkInId,
+          user: userRef.current,
+          memberName: responderName,
+        })
+          .then(() => {
+            stopContinuousDistressSound();
+            void clearDistressNotification();
+          })
+          .catch(() => {});
+      }
+    };
+
+    const handleSwMessage = (event: MessageEvent) => {
+      const payload = event.data as
+        | {
+            type?: string;
+            action?: string;
+            kind?: string;
+            data?: {
+              checkInId?: string;
+              deviceId?: string;
+              lat?: number;
+              lng?: number;
+            };
+          }
+        | undefined;
+      if (payload?.type === 'SEGURANCA_NOTIFICATION_ACTION') {
+        applyNotificationAction(payload.action || 'open-map', payload.data);
+      } else if (payload?.type === 'SEGURANCA_PUSH_WAKE') {
+        if (payload.kind === 'attention') {
+          startContinuousDistressSound();
+          startNativeDistressAlarm({
+            checkInId: payload.data?.checkInId,
+            memberName: 'Familiar',
+            deviceName: 'Celular',
+            message: 'Pedido de socorro recebido.',
+            lat: payload.data?.lat,
+            lng: payload.data?.lng,
+          });
+        } else if (
+          payload.kind === 'location_request' &&
+          sharingEnabledRef.current
+        ) {
+          void respondToLocationRequest(
+            payload.data?.checkInId,
+            myDeviceRef.current?.deviceId || userRef.current?.uid,
+            false
+          );
+        }
+      }
+    };
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
+    if (pendingNotifActionRef.current && circle?.circleId && myDevice?.deviceId) {
+      const queued = pendingNotifActionRef.current;
+      pendingNotifActionRef.current = null;
+      applyNotificationAction(queued.action, queued.data);
+    }
+
+    return () => {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+    };
+  }, [circle?.circleId, myDevice?.deviceId]);
+
+  // Sync local sharing state from Firestore device document on load
+  useEffect(() => {
+    if (myDevice) {
+      setSharingEnabled(myDevice.sharingEnabled);
+    }
+  }, [myDevice?.deviceId, myDevice?.sharingEnabled]);
+
+  const pushGeoPosition = useCallback(
+    async (
+      coords: LatLngLiteral,
+      accuracy: number,
+      speedKmh: number,
+      sourceLabel: string,
+      force = false
+    ): Promise<boolean> => {
+      setGpsError(null);
+      setCurrentCoords(coords);
+
+      const activeCircle = circleRef.current;
+      const activeDevice = myDeviceRef.current;
+      const activeUser = userRef.current;
+      const activeZones = safeZonesRef.current;
+
+      if (!activeCircle || !activeDevice || !activeUser) return false;
+
+      const now = Date.now();
+      const prev = lastPushRef.current;
+      const movedMeters = prev
+        ? calculateDistanceMeters(prev, coords)
+        : Infinity;
+
+      if (!force && prev && now - prev.at < 55_000) {
+        if (now - prev.at < 5000 || movedMeters < 10) {
+          return false;
+        }
+      }
+
+      let batteryLevel = activeDevice.batteryLevel;
+      let isCharging = activeDevice.isCharging;
+      try {
+        const navWithBattery = navigator as Navigator & {
+          getBattery?: () => Promise<{ level: number; charging: boolean }>;
+        };
+        if (navWithBattery.getBattery) {
+          const bat = await navWithBattery.getBattery();
+          batteryLevel = Math.round(bat.level * 100);
+          isCharging = bat.charging;
+        }
+      } catch {
+        // Ignore battery API restrictions
+      }
+
+      await updateDeviceTelemetry({
+        circleId: activeCircle.circleId,
+        deviceId: activeDevice.deviceId,
+        lat: coords.lat,
+        lng: coords.lng,
+        accuracy,
+        batteryLevel,
+        isCharging,
+        speedKmh,
+        movementState: speedKmh >= 3 ? 'moving' : 'stationary',
+        addressLabel: sourceLabel,
+        sharingEnabled: true,
+      });
+      lastPushRef.current = { at: Date.now(), ...coords };
+
+      const matchedNow = getMatchingSafeZones(coords, activeZones);
+      const matchedIds = matchedNow.map((z) => z.zoneId);
+      const newlyEntered = matchedNow.filter(
+        (z) => !lastZoneIdsRef.current.includes(z.zoneId)
+      );
+      if (lastZoneIdsRef.current.length > 0 || matchedIds.length > 0) {
+        for (const zone of newlyEntered) {
+          void createFamilyCheckIn({
+            user: activeUser,
+            circle: activeCircle,
+            device: { ...activeDevice, ...coords },
+            type: 'zone_entry',
+            message: `Entrou na zona segura: ${zone.name}`,
+          });
+        }
+      }
+      lastZoneIdsRef.current = matchedIds;
+      return true;
+    },
+    []
+  );
+
+  const showLocationReqNotice = useCallback((text: string) => {
+    setLocationReqBanner(text);
+    if (locationReqTimerRef.current !== null) {
+      window.clearTimeout(locationReqTimerRef.current);
+    }
+    locationReqTimerRef.current = window.setTimeout(() => {
+      setLocationReqBanner(null);
+      locationReqTimerRef.current = null;
+    }, 6500);
+  }, []);
+
+  const acquireSharedGeoFix = useCallback(
+    async (fresh = true): Promise<GeoFixResult | null> => {
+      if (geoFixInFlightRef.current) {
+        return geoFixInFlightRef.current;
+      }
+      const promise = getBestCurrentPosition({ fresh }).finally(() => {
+        geoFixInFlightRef.current = null;
+      });
+      geoFixInFlightRef.current = promise;
+      return promise;
+    },
+    []
+  );
+
+  const respondToLocationRequest = useCallback(
+    async (
+      checkInId?: string,
+      targetDeviceId?: string,
+      forceEnableSharing = false
+    ) => {
+      if (checkInId) {
+        respondedLocationReqIdsRef.current.add(checkInId);
+      }
+      const activeUser = userRef.current;
+      const activeCircle = circleRef.current;
+      const activeDevice = myDeviceRef.current;
+      if (!activeUser || !activeCircle || !activeDevice) return;
+
+      if (forceEnableSharing && !sharingEnabledRef.current) {
+        setSharingEnabled(true);
+        sharingEnabledRef.current = true;
+        void recordLocationConsent(activeUser.uid).catch(() => {});
+      }
+      if (!sharingEnabledRef.current && !forceEnableSharing) return;
+
+      const freshFix = await acquireSharedGeoFix(true);
+      const cachedWatch =
+        latestWatchFixRef.current &&
+        Date.now() - latestWatchFixRef.current.at < 90_000
+          ? latestWatchFixRef.current
+          : null;
+      const fix = freshFix ?? cachedWatch;
+
+      if (fix) {
+        await pushGeoPosition(
+          fix.coords,
+          fix.accuracy,
+          fix.speedKmh,
+          'Atualizado após solicitação da família',
+          true
+        );
+      } else if (forceEnableSharing) {
+        await updateDeviceTelemetry({
+          circleId: activeCircle.circleId,
+          deviceId: activeDevice.deviceId,
+          lat: activeDevice.lat,
+          lng: activeDevice.lng,
+          accuracy: activeDevice.accuracy,
+          batteryLevel: activeDevice.batteryLevel,
+          isCharging: activeDevice.isCharging,
+          speedKmh: 0,
+          movementState: 'stationary',
+          addressLabel: 'Compartilhamento reativado (aguardando GPS)',
+          sharingEnabled: true,
+        });
+      }
+      if (
+        checkInId &&
+        targetDeviceId &&
+        targetDeviceId === activeDevice.deviceId
+      ) {
+        const responderName =
+          activeDevice.displayName || activeUser.displayName || 'Familiar';
+        await acknowledgeDistressAlert({
+          circleId: activeCircle.circleId,
+          checkInId,
+          user: activeUser,
+          memberName: responderName,
+        }).catch(() => {});
+      }
+      if (forceEnableSharing) {
+        showLocationReqNotice(
+          fix
+            ? 'Sua posição atual foi enviada para a família.'
+            : 'Compartilhamento reativado — aguardando sinal de GPS.'
+        );
+      }
+    },
+    [acquireSharedGeoFix, pushGeoPosition, showLocationReqNotice]
+  );
+
+  // Multi-source Geolocation watcher + 1-minute heartbeat (GPS + Wi-Fi + Mobile Network)
+  const hasMyDevice = Boolean(myDevice);
+  useEffect(() => {
+    if (!sharingEnabled || leavingCircle || !hasMyDevice) {
+      return;
+    }
+    if (!('geolocation' in navigator)) {
+      setGpsError('Geolocalização não suportada neste navegador.');
+      return;
+    }
+
+    let cancelled = false;
+
+    const pushFromPosition = async (
+      pos: GeolocationPosition,
+      sourceLabel: string,
+      force = false
+    ) => {
+      if (cancelled) return;
+      const speedKmh =
+        pos.coords.speed && pos.coords.speed > 0
+          ? Math.round(pos.coords.speed * 3.6)
+          : 0;
+      const coords = {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+      };
+      const accuracy = pos.coords.accuracy ?? 20;
+      latestWatchFixRef.current = {
+        coords,
+        accuracy,
+        speedKmh,
+        at: Date.now(),
+      };
+      await pushGeoPosition(coords, accuracy, speedKmh, sourceLabel, force);
+    };
+
+    const syncNow = async (force = false) => {
+      if (cancelled) return;
+      const prevAt = lastPushRef.current?.at ?? 0;
+      if (!force && Date.now() - prevAt < 55_000) return;
+      const freshFix = await acquireSharedGeoFix(true);
+      if (cancelled) return;
+      const recentWatch =
+        latestWatchFixRef.current &&
+        Date.now() - latestWatchFixRef.current.at < 90_000
+          ? latestWatchFixRef.current
+          : null;
+      const fix = freshFix ?? recentWatch;
+      if (fix) {
+        const label =
+          'source' in fix && fix.source === 'network'
+            ? 'Atualização automática (Wi-Fi / Dados móveis)'
+            : 'Atualização automática (GPS + Wi-Fi / Dados móveis)';
+        await pushGeoPosition(
+          fix.coords,
+          fix.accuracy,
+          fix.speedKmh,
+          label,
+          true
+        );
+      }
+    };
+
+    // Push immediately on start and check every 20s so updates stay close to every 1 minute
+    void syncNow(true);
+    const heartbeatTimer = window.setInterval(() => {
+      void syncNow(false);
+    }, 20_000);
+
+    const onWakeSync = () => {
+      const prevAt = lastPushRef.current?.at ?? 0;
+      if (document.visibilityState === 'visible') {
+        void syncNow(Date.now() - prevAt >= 15_000);
+      } else {
+        void syncNow(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onWakeSync);
+    window.addEventListener('focus', onWakeSync);
+    window.addEventListener('pageshow', onWakeSync);
+    window.addEventListener('online', onWakeSync);
+
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        void pushFromPosition(
+          pos,
+          'Localização ativa (GPS / Wi-Fi / Rede móvel)',
+          false
+        );
+      },
+      (err) => {
+        if (err.code === err.PERMISSION_DENIED) {
+          setGpsError(
+            'Permissão de localização negada no navegador. Libere o acesso para transmitir sua posição.'
+          );
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          (fallbackPos) => {
+            void pushFromPosition(
+              fallbackPos,
+              'Localização via Wi-Fi / Rede móvel',
+              false
+            );
+          },
+          () => {
+            setGpsError(
+              'Aguardando sinal de localização (GPS, Wi-Fi ou rede móvel).'
+            );
+          },
+          {
+            enableHighAccuracy: false,
+            maximumAge: 30000,
+            timeout: 8000,
+          }
+        );
+      },
+      {
+        enableHighAccuracy: true,
+        maximumAge: 5000,
+        timeout: 15000,
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(heartbeatTimer);
+      document.removeEventListener('visibilitychange', onWakeSync);
+      window.removeEventListener('focus', onWakeSync);
+      window.removeEventListener('pageshow', onWakeSync);
+      window.removeEventListener('online', onWakeSync);
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [
+    sharingEnabled,
+    leavingCircle,
+    circle?.circleId,
+    user?.uid,
+    hasMyDevice,
+    acquireSharedGeoFix,
+    pushGeoPosition,
+  ]);
+
+  // Optional Screen Wake Lock to sustain 1-minute updates continuously while open
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'seguranca_familiar_wake_lock',
+        keepScreenAwake ? '1' : '0'
+      );
+    } catch {
+      // Ignore storage errors
+    }
+
+    if (
+      !keepScreenAwake ||
+      !sharingEnabled ||
+      leavingCircle ||
+      !circle?.circleId ||
+      !wakeLockSupported
+    ) {
+      return;
+    }
+
+    let sentinel: WakeLockSentinel | null = null;
+    let released = false;
+
+    const acquire = async () => {
+      if (released || document.visibilityState !== 'visible') return;
+      try {
+        sentinel = await navigator.wakeLock.request('screen');
+      } catch {
+        // Ignore OS battery/visibility wake-lock rejections
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquire();
+      }
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      released = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (sentinel) {
+        void sentinel.release().catch(() => {});
+      }
+    };
+  }, [
+    keepScreenAwake,
+    sharingEnabled,
+    leavingCircle,
+    circle?.circleId,
+    wakeLockSupported,
+  ]);
+
+  const handleForceLocationSync = useCallback(async (): Promise<boolean> => {
+    if (!sharingEnabled || syncingLocation) return false;
+    setSyncingLocation(true);
+    try {
+      const freshFix = await acquireSharedGeoFix(true);
+      const recentWatch =
+        latestWatchFixRef.current &&
+        Date.now() - latestWatchFixRef.current.at < 90_000
+          ? latestWatchFixRef.current
+          : null;
+      const fix = freshFix ?? recentWatch;
+      if (!fix) return false;
+      const label =
+        'source' in fix && fix.source === 'network'
+          ? 'Atualização manual (Wi-Fi / Dados móveis)'
+          : 'Atualização manual (GPS + Wi-Fi / Dados móveis)';
+      await pushGeoPosition(
+        fix.coords,
+        fix.accuracy,
+        fix.speedKmh,
+        label,
+        true
+      );
+      return true;
+    } finally {
+      setSyncingLocation(false);
+    }
+  }, [acquireSharedGeoFix, sharingEnabled, syncingLocation, pushGeoPosition]);
+
+  const handleToggleSharing = useCallback(
+    async (nextEnabled: boolean) => {
+      setSharingEnabled(nextEnabled);
+      if (!user || !circle || !myDevice) return;
+      if (nextEnabled) {
+        await recordLocationConsent(user.uid);
+      }
+      await updateDeviceTelemetry({
+        circleId: circle.circleId,
+        deviceId: myDevice.deviceId,
+        lat: myDevice.lat,
+        lng: myDevice.lng,
+        accuracy: myDevice.accuracy,
+        batteryLevel: myDevice.batteryLevel,
+        isCharging: myDevice.isCharging,
+        speedKmh: 0,
+        movementState: nextEnabled ? 'stationary' : 'paused',
+        addressLabel: nextEnabled
+          ? 'Localização em tempo real ativa'
+          : 'Compartilhamento pausado',
+        sharingEnabled: nextEnabled,
+      });
+    },
+    [user, circle, myDevice]
+  );
+
+  const handleGoogleLogin = async () => {
+    try {
+      if (isRunningInsideNativeAndroidApk()) {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      }
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      console.error('Erro no login Google:', err);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setLeavingCircle(true);
+    setMapOpened(false);
+    await new Promise((r) => setTimeout(r, 60));
+    await signOut(auth);
+    setLeavingCircle(false);
+  };
+
+  const handleLeaveCircle = async () => {
+    if (!user || !circle) return;
+    setLeavingCircle(true);
+    // Allow active Firestore snapshot listeners to unmount cleanly before deleting documents
+    await new Promise((r) => setTimeout(r, 60));
+    try {
+      await leaveFamilyCircle({ user, circle, devices });
+      setCircle(null);
+      setDevicesMap({});
+      setZonesMap({});
+      setCheckIns([]);
+      setSelectedDeviceId(null);
+      setRouteTargetDevice(null);
+      setMapOpened(false);
+      setActiveTab('devices');
+    } finally {
+      setLeavingCircle(false);
+    }
+  };
+
+  const handleQuickHeaderAction = async () => {
+    if (!sharingEnabled) {
+      await handleToggleSharing(true);
+      return;
+    }
+    if (!user || !circle || !myDevice) return;
+    setQuickCheckInBusy(true);
+    try {
+      await createFamilyCheckIn({
+        user,
+        circle,
+        device: myDevice,
+        type: 'checkin',
+        message: 'Check-in rápido: tudo bem por aqui.',
+      });
+      setActiveTab('history');
+      setMobileDrawerOpen(true);
+    } finally {
+      setQuickCheckInBusy(false);
+    }
+  };
+
+  const handleRequestNotifications = async () => {
+    const next = await requestNotificationPermission();
+    setNotifPermission(next);
+    if (next === 'granted') {
+      setNotifPromptDismissed(true);
+      setNotifGuideFeedback(null);
+      setNotifGuideOpen(false);
+    } else if (next === 'denied') {
+      setNotifGuideFeedback(
+        'As notificações continuam bloqueadas — siga os passos acima para liberar no celular.'
+      );
+    }
+  };
+
+  const handleAcknowledgeAllActive = async () => {
+    if (!user || !circle || activeAlerts.length === 0 || acknowledging) return;
+    setAcknowledging(true);
+    try {
+      const responderName =
+        myDevice?.displayName || user.displayName || 'Familiar';
+      await Promise.all(
+        activeAlerts.map((alert) =>
+          acknowledgeDistressAlert({
+            circleId: circle.circleId,
+            checkInId: alert.checkInId,
+            user,
+            memberName: responderName,
+          })
+        )
+      );
+      stopContinuousDistressSound();
+      void clearDistressNotification();
+    } catch (err) {
+      setDistressError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível confirmar o alerta.'
+      );
+    } finally {
+      setAcknowledging(false);
+    }
+  };
+
+  const handleTriggerDistressNow = async () => {
+    if (distressSending) return;
+    if (!user || !circle || !myDevice) {
+      setDistressError('Seu aparelho ainda não está conectado ao círculo.');
+      return;
+    }
+    setDistressError(null);
+    setDistressSending(true);
+    try {
+      const fix = await acquireSharedGeoFix(true);
+      const coords = fix?.coords ?? currentCoords ?? {
+        lat: myDevice.lat,
+        lng: myDevice.lng,
+      };
+      if (fix) {
+        setCurrentCoords(fix.coords);
+      }
+
+      const updatedDevice: FamilyDevice = {
+        ...myDevice,
+        lat: coords.lat,
+        lng: coords.lng,
+        accuracy: fix?.accuracy ?? myDevice.accuracy,
+        sharingEnabled: true,
+      };
+
+      await updateDeviceTelemetry({
+        circleId: circle.circleId,
+        deviceId: myDevice.deviceId,
+        lat: coords.lat,
+        lng: coords.lng,
+        accuracy: fix?.accuracy ?? (myDevice.accuracy || 20),
+        batteryLevel: myDevice.batteryLevel,
+        isCharging: myDevice.isCharging,
+        speedKmh: fix?.speedKmh ?? 0,
+        movementState: 'stationary',
+        addressLabel: 'Pedido de socorro enviado (GPS / Wi-Fi / Rede móvel)',
+        sharingEnabled: true,
+      });
+      setSharingEnabled(true);
+
+      await createFamilyCheckIn({
+        user,
+        circle,
+        device: updatedDevice,
+        type: 'attention',
+        message: 'PEDIDO DE SOCORRO: Preciso de ajuda na minha localização atual.',
+      });
+
+      setDistressSentBanner(
+        recipientCount > 0
+          ? `Pedido de socorro acionado para ${recipientCount} ${
+              recipientCount === 1 ? 'outro celular' : 'outros celulares'
+            } do círculo.`
+          : 'Pedido de socorro acionado no círculo familiar com sua localização atual.'
+      );
+      setTimeout(() => {
+        setDistressSentBanner(null);
+      }, 6000);
+    } catch (err) {
+      setDistressError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível enviar o pedido de socorro.'
+      );
+    } finally {
+      setDistressSending(false);
+    }
+  };
+
+  const handleRequestLocationNow = async (targetDevice?: FamilyDevice) => {
+    if (!user || !circle || !myDevice || requestingLocTargetId) return;
+    const targetKey = targetDevice ? targetDevice.deviceId : '__all__';
+    setRequestingLocTargetId(targetKey);
+    try {
+      await createFamilyCheckIn({
+        user,
+        circle,
+        device: myDevice,
+        type: 'location_request',
+        targetDeviceId: targetDevice?.deviceId,
+        message: targetDevice
+          ? `Solicitou a posição atual de ${targetDevice.displayName}`
+          : 'Solicitou a posição atual de todos do círculo',
+      });
+      showLocationReqNotice(
+        targetDevice
+          ? `Alerta enviado para ${targetDevice.displayName}. Se o celular estiver ativo ou ao tocar na notificação, o mapa atualizará na hora.`
+          : 'Alerta de posição enviado para todos os celulares da família.'
+      );
+    } catch (err) {
+      setDistressError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível enviar a solicitação de posição.'
+      );
+    } finally {
+      setRequestingLocTargetId(null);
+    }
+  };
+
+  const quotaBanner = quotaExceeded ? (
+    <div className="bg-amber-50 dark:bg-amber-950/80 border-b border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-100 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+      <span>
+        Google Maps Platform quota reached. If you are the app owner, visit{' '}
+        <a
+          href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline font-semibold text-amber-950 dark:text-amber-50 hover:text-amber-800 dark:hover:text-amber-200"
+        >
+          maps developer site
+        </a>{' '}
+        for instructions to update your account.
+      </span>
+    </div>
+  ) : null;
+
+  if (!authReady || !user || !circle) {
+    return (
+      <>
+        {quotaBanner}
+        <AuthOnboarding
+          user={user}
+          authLoading={!authReady}
+          onGoogleLogin={handleGoogleLogin}
+          onSignOut={handleSignOut}
+          onCircleReady={() => {
+            // Firestore snapshot automatically activates workspace
+          }}
+          currentCoords={currentCoords}
+        />
+        <OfflineIndicator />
+      </>
+    );
+  }
+
+  return (
+      <div className="fixed inset-0 flex flex-col bg-slate-50 dark:bg-slate-950 overflow-hidden">
+        {quotaBanner}
+
+        <header className="h-14 sm:h-16 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-3 sm:px-6 flex items-center justify-between gap-4 sm:gap-8 shrink-0 z-30">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen((v) => !v)}
+              aria-label="Abrir painel lateral"
+              className="hidden md:inline-flex lg:hidden p-2 -ml-2 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+            >
+              {mobileDrawerOpen ? (
+                <X className="w-5 h-5" />
+              ) : (
+                <Menu className="w-5 h-5" />
+              )}
+            </button>
+            <span className="text-base sm:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap shrink-0">
+              Segurança Familiar
+            </span>
+          </div>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('devices');
+                setMobileDrawerOpen((v) => (activeTab === 'devices' ? !v : true));
+              }}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'devices'
+                  ? 'text-blue-700 dark:text-blue-400 underline underline-offset-8 decoration-2'
+                  : 'hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Aparelhos
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('zones');
+                setMobileDrawerOpen(true);
+              }}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'zones'
+                  ? 'text-blue-700 dark:text-blue-400 underline underline-offset-8 decoration-2'
+                  : 'hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Zonas Seguras
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('history');
+                setMobileDrawerOpen(true);
+              }}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'history'
+                  ? 'text-blue-700 dark:text-blue-400 underline underline-offset-8 decoration-2'
+                  : 'hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Histórico
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('privacy');
+                setMobileDrawerOpen(true);
+              }}
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                activeTab === 'privacy'
+                  ? 'text-blue-700 dark:text-blue-400 underline underline-offset-8 decoration-2'
+                  : 'hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <span>Conta</span>
+              {notifPermission !== 'granted' && (
+                <span
+                  aria-label="Notificações não ativadas"
+                  className="w-2 h-2 rounded-full bg-amber-500"
+                />
+              )}
+            </button>
+          </nav>
+
+          <div className="shrink-0">
+            <button
+              type="button"
+              disabled={quickCheckInBusy}
+              onClick={() => void handleQuickHeaderAction()}
+              className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              {!sharingEnabled
+                ? 'Ativar GPS'
+                : quickCheckInBusy
+                  ? 'Enviando...'
+                  : 'Fazer Check-in'}
+            </button>
+          </div>
+        </header>
+
+        {incomingAlertsFromOthers.length > 0 && (() => {
+          const topAlert = incomingAlertsFromOthers[0];
+          const targetDev = devicesMap[topAlert.deviceId] ?? null;
+          return (
+            <div
+              role="alert"
+              className="bg-red-700 text-white px-4 sm:px-6 py-3 border-b border-red-800 shrink-0 z-20"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center flex-wrap gap-x-2 text-xs sm:text-sm font-bold">
+                      <span>
+                        Pedido de Socorro · {topAlert.memberName} (
+                        {topAlert.deviceName})
+                      </span>
+                      <span className="font-mono font-normal text-red-100 text-xs tabular-nums">
+                        {formatRelativeTime(topAlert.createdAt?.toDate?.())}
+                      </span>
+                    </div>
+                    <p className="text-xs sm:text-sm text-red-50 leading-snug">
+                      {topAlert.message}{' '}
+                      <span className="font-mono text-[11px] text-red-200 tabular-nums">
+                        ({formatCoords(topAlert.lat, topAlert.lng)})
+                      </span>
+                    </p>
+                    {notifPermission !== 'granted' && (
+                      <p className="text-[11px] text-red-100/95">
+                        Notificações do celular desativadas — mantendo aviso e sirene na tela.{' '}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (notifPermission === 'default') {
+                              void handleRequestNotifications();
+                            } else {
+                              setNotifGuideFeedback(null);
+                              setNotifGuideOpen(true);
+                            }
+                          }}
+                          className="underline font-semibold text-white hover:text-red-50"
+                        >
+                          {notifPermission === 'default'
+                            ? 'Ativar avisos'
+                            : 'Liberar avisos'}
+                        </button>
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center flex-wrap gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFocusTarget({ lat: topAlert.lat, lng: topAlert.lng });
+                      setSelectedDeviceId(topAlert.deviceId);
+                      setMapOpened(true);
+                      setMobileDrawerOpen(false);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white text-red-800 hover:bg-red-50 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <MapPin className="w-3.5 h-3.5" />
+                    Ver no mapa
+                  </button>
+                  {targetDev && myDevice && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRouteTargetDevice(targetDev);
+                        setSelectedDeviceId(targetDev.deviceId);
+                        setFocusTarget({
+                          lat: targetDev.lat,
+                          lng: targetDev.lng,
+                        });
+                        setMapOpened(true);
+                        setMobileDrawerOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-red-800 text-white hover:bg-red-900 border border-red-600 rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      <Navigation className="w-3.5 h-3.5" />
+                      Traçar rota
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={acknowledging}
+                    onClick={() => void handleAcknowledgeAllActive()}
+                    className="px-3.5 py-1.5 text-xs font-bold bg-white text-red-800 hover:bg-red-50 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    {acknowledging ? 'Confirmando...' : 'Ciente'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {incomingAlertsFromOthers.length === 0 && myActiveAlerts.length > 0 && (
+          <div className="bg-amber-700 text-white px-4 sm:px-6 py-2.5 text-xs sm:text-sm flex items-center justify-between gap-3 shrink-0 z-20">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span className="truncate">
+                Seu Pedido de Socorro está ativo nos celulares do círculo (sem som aqui).
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={acknowledging}
+              onClick={() => void handleAcknowledgeAllActive()}
+              className="px-3 py-1 text-xs font-semibold bg-white text-amber-900 hover:bg-amber-50 disabled:opacity-60 rounded-md whitespace-nowrap shrink-0"
+            >
+              {acknowledging ? 'Encerrando...' : 'Encerrar'}
+            </button>
+          </div>
+        )}
+
+        {activeAlerts.length === 0 && distressSentBanner && (
+          <div className="bg-teal-700 text-white px-4 sm:px-6 py-2.5 text-xs sm:text-sm flex items-center justify-between gap-3 shrink-0 z-20">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{distressSentBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDistressSentBanner(null)}
+              aria-label="Fechar aviso"
+              className="p-1 text-teal-100 hover:text-white rounded"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {locationReqBanner && (
+          <div className="bg-blue-700 text-white px-4 sm:px-6 py-2.5 text-xs sm:text-sm flex items-center justify-between gap-3 shrink-0 z-20">
+            <div className="flex items-center gap-2 min-w-0">
+              <LocateFixed className="w-4 h-4 shrink-0" />
+              <span>{locationReqBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLocationReqBanner(null)}
+              aria-label="Fechar aviso de posição"
+              className="p-1 text-blue-100 hover:text-white rounded shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {pendingLocationRequestForMe && (
+          <div className="bg-teal-50 dark:bg-teal-950/60 border-b border-teal-200 dark:border-teal-900 text-teal-950 dark:text-teal-100 px-3 sm:px-6 py-2 text-xs flex items-center justify-between gap-2 shrink-0 z-20">
+            <div className="flex items-center gap-2 min-w-0">
+              <LocateFixed className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+              <span className="truncate">
+                {pendingLocationRequestForMe.memberName} solicitou sua posição agora.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void respondToLocationRequest(
+                  pendingLocationRequestForMe.checkInId,
+                  pendingLocationRequestForMe.targetDeviceId,
+                  true
+                )
+              }
+              className="px-3 py-1 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap shrink-0"
+            >
+              Ativar e enviar posição
+            </button>
+          </div>
+        )}
+
+        {distressError && (
+          <div className="bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-900 text-red-800 dark:text-red-200 px-4 py-2 text-xs flex items-center justify-between gap-2 shrink-0 z-20">
+            <span>{distressError}</span>
+            <button
+              type="button"
+              onClick={() => setDistressError(null)}
+              aria-label="Fechar erro"
+              className="p-0.5 text-red-600 dark:text-red-300 hover:text-red-900 dark:hover:text-white"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {notifPermission === 'default' && !notifPromptDismissed && (
+          <div className="bg-blue-50 dark:bg-blue-950/50 border-b border-blue-200 dark:border-blue-900 text-blue-950 dark:text-blue-100 px-3 sm:px-6 py-1.5 text-xs flex items-center justify-between gap-2 shrink-0 z-20">
+            <div className="flex items-center gap-2 min-w-0">
+              <Bell className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+              <span className="truncate">
+                Ative notificações para receber Socorro e Check-ins mesmo com o app fechado.
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleRequestNotifications()}
+                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md whitespace-nowrap"
+              >
+                Ativar
+              </button>
+              <button
+                type="button"
+                onClick={() => setNotifPromptDismissed(true)}
+                aria-label="Dispensar aviso de notificações"
+                className="p-1 text-blue-700 dark:text-blue-300 hover:text-blue-950 dark:hover:text-white rounded"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(notifPermission === 'denied' || notifPermission === 'unsupported') &&
+          !notifPromptDismissed && (
+            <div className="bg-amber-50 dark:bg-amber-950/50 border-b border-amber-200 dark:border-amber-900 text-amber-950 dark:text-amber-100 px-3 sm:px-6 py-1.5 text-xs flex items-center justify-between gap-2 shrink-0 z-20">
+              <div className="flex items-center gap-2 min-w-0">
+                <BellOff className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {notifPermission === 'denied'
+                    ? 'Notificações bloqueadas — alertas só tocam e aparecem enquanto o app estiver aberto.'
+                    : 'Notificações indisponíveis neste navegador — alertas só aparecem com o app aberto.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNotifGuideFeedback(null);
+                    setNotifGuideOpen(true);
+                  }}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-md whitespace-nowrap"
+                >
+                  {notifPermission === 'denied' ? 'Como liberar' : 'Como ativar'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNotifPromptDismissed(true)}
+                  aria-label="Dispensar aviso de notificações bloqueadas"
+                  className="p-1 text-amber-700 dark:text-amber-300 hover:text-amber-950 dark:hover:text-white rounded"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+        <div className="lg:hidden shrink-0 px-3 py-2 bg-red-50/80 dark:bg-red-950/40 border-b border-red-200/80 dark:border-red-900/70 z-20">
+          <button
+            type="button"
+            disabled={distressSending}
+            onClick={() => void handleTriggerDistressNow()}
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-bold text-white bg-red-700 hover:bg-red-800 disabled:opacity-60 rounded-lg transition-colors"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            {distressSending
+              ? 'Acionando familiares...'
+              : 'Pedido de Socorro'}
+          </button>
+        </div>
+
+        <div className="flex-1 flex min-h-0 relative">
+          <aside
+            className={`${
+              mobileDrawerOpen
+                ? 'absolute inset-y-0 left-0 z-20 flex w-full sm:w-[340px]'
+                : 'hidden'
+            } lg:static lg:flex flex-col lg:w-[340px] bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0 h-full`}
+          >
+            <div className="hidden lg:block p-3 border-b border-slate-200 dark:border-slate-800 bg-red-50/70 dark:bg-red-950/35 shrink-0">
+              <button
+                type="button"
+                disabled={distressSending}
+                onClick={() => void handleTriggerDistressNow()}
+                className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 text-sm font-bold text-white bg-red-700 hover:bg-red-800 disabled:opacity-60 rounded-lg transition-colors"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                {distressSending
+                  ? 'Acionando familiares...'
+                  : 'Pedido de Socorro'}
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 sm:p-4">
+              {activeTab === 'devices' && (
+                <DeviceListPanel
+                  user={user}
+                  circle={circle}
+                  devices={devices}
+                  safeZones={safeZones}
+                  myDevice={myDevice}
+                  selectedDeviceId={selectedDeviceId}
+                  alertDeviceIds={alertDeviceIds}
+                  onSelectDevice={(dev) => {
+                    setSelectedDeviceId(dev.deviceId);
+                    setFocusTarget({ lat: dev.lat, lng: dev.lng });
+                    setMobileDrawerOpen(false);
+                  }}
+                  onRequestRoute={(dev) => {
+                    setRouteTargetDevice(dev);
+                    setSelectedDeviceId(dev.deviceId);
+                    setFocusTarget({ lat: dev.lat, lng: dev.lng });
+                    setMapOpened(true);
+                    setMobileDrawerOpen(false);
+                  }}
+                  onRequestLocationNow={(dev) =>
+                    void handleRequestLocationNow(dev)
+                  }
+                  requestingLocationDeviceId={requestingLocTargetId}
+                />
+              )}
+
+              {activeTab === 'zones' && (
+                <SafeZoneManager
+                  user={user}
+                  circle={circle}
+                  safeZones={safeZones}
+                  devices={devices}
+                  myDevice={myDevice}
+                  mapsReady={
+                    mapOpened &&
+                    Boolean(MAPS_API_KEY) &&
+                    !quotaExceeded &&
+                    !mapRenderFailed
+                  }
+                  onOpenMap={() => {
+                    setMapOpened(true);
+                    setMobileDrawerOpen(false);
+                  }}
+                  mapPickingMode={mapPickingMode}
+                  onToggleMapPicking={(enabled) => {
+                    setMapPickingMode(enabled);
+                    if (enabled) {
+                      setMapOpened(true);
+                      setMobileDrawerOpen(false);
+                    }
+                  }}
+                  draftCoords={draftZoneCoords}
+                  onDraftCoordsChange={(coords) => {
+                    setDraftZoneCoords(coords);
+                    if (coords) setFocusTarget(coords);
+                  }}
+                  draftRadius={draftZoneRadius}
+                  onDraftRadiusChange={setDraftZoneRadius}
+                  onFocusZone={(zone) => {
+                    setFocusTarget({ lat: zone.lat, lng: zone.lng });
+                    setMapOpened(true);
+                    setMobileDrawerOpen(false);
+                  }}
+                />
+              )}
+
+              {activeTab === 'history' && (
+                <CheckInFeed
+                  user={user}
+                  circle={circle}
+                  myDevice={myDevice}
+                  checkIns={checkIns}
+                  onFocusCoords={(coords) => {
+                    setFocusTarget(coords);
+                    setMapOpened(true);
+                    setMobileDrawerOpen(false);
+                  }}
+                  onTriggerDistress={() => void handleTriggerDistressNow()}
+                  distressSending={distressSending}
+                  onRequestFamilyLocationNow={() =>
+                    void handleRequestLocationNow()
+                  }
+                  requestingFamilyLocation={requestingLocTargetId === '__all__'}
+                />
+              )}
+
+              {activeTab === 'privacy' && (
+                <PrivacyConsentPanel
+                  user={user}
+                  circle={circle}
+                  myDevice={myDevice}
+                  sharingEnabled={sharingEnabled}
+                  onToggleSharing={(val) => void handleToggleSharing(val)}
+                  onSyncNow={handleForceLocationSync}
+                  syncingLocation={syncingLocation}
+                  keepScreenAwake={keepScreenAwake}
+                  wakeLockSupported={wakeLockSupported}
+                  onToggleKeepScreenAwake={setKeepScreenAwake}
+                  theme={theme}
+                  onChangeTheme={setTheme}
+                  gpsError={gpsError}
+                  onLeaveCircle={handleLeaveCircle}
+                  notifPermission={notifPermission}
+                  onRequestNotifications={handleRequestNotifications}
+                  onOpenNotifGuide={() => {
+                    setNotifGuideFeedback(null);
+                    setNotifGuideOpen(true);
+                  }}
+                  quotaExceeded={quotaExceeded}
+                />
+              )}
+            </div>
+          </aside>
+
+          <main className="flex-1 min-w-0 h-full relative">
+            {latestCheckInNotice && incomingAlertsFromOthers.length === 0 && (
+              <div
+                role="status"
+                className="absolute top-3 left-3 right-3 sm:left-auto sm:right-3 sm:w-80 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border border-slate-200 dark:border-slate-700 shadow-lg rounded-xl p-3 z-20 flex items-start gap-2.5"
+              >
+                <CheckCircle2 className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {latestCheckInNotice.type === 'zone_entry'
+                        ? `Zona Segura · ${latestCheckInNotice.memberName}`
+                        : `Check-in · ${latestCheckInNotice.memberName}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLatestCheckInNotice(null)}
+                      aria-label="Fechar notificação de check-in"
+                      className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-snug">
+                    {latestCheckInNotice.message}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFocusTarget({
+                        lat: latestCheckInNotice.lat,
+                        lng: latestCheckInNotice.lng,
+                      });
+                      setSelectedDeviceId(latestCheckInNotice.deviceId);
+                      setMapOpened(true);
+                      setMobileDrawerOpen(false);
+                      setLatestCheckInNotice(null);
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300"
+                  >
+                    <MapPin className="w-3 h-3" />
+                    Ver no mapa
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!mapOpened ? (
+              <MapStandbyView
+                circle={circle}
+                devices={devices}
+                safeZones={safeZones}
+                myDevice={myDevice}
+                selectedDeviceId={selectedDeviceId}
+                alertDeviceIds={alertDeviceIds}
+                quotaExceeded={quotaExceeded}
+                mapsConfigured={Boolean(MAPS_API_KEY)}
+                onSelectDeviceId={(id) => {
+                  setSelectedDeviceId(id);
+                  if (devicesMap[id]) {
+                    setFocusTarget({
+                      lat: devicesMap[id].lat,
+                      lng: devicesMap[id].lng,
+                    });
+                  }
+                }}
+                onOpenMap={() => setMapOpened(true)}
+                onRequestRouteToDevice={(dev) => {
+                  setRouteTargetDevice(dev);
+                  setSelectedDeviceId(dev.deviceId);
+                  setFocusTarget({ lat: dev.lat, lng: dev.lng });
+                  setMapOpened(true);
+                }}
+                onRequestLocationToDevice={(dev) =>
+                  void handleRequestLocationNow(dev)
+                }
+                requestingLocationDeviceId={requestingLocTargetId}
+              />
+            ) : !MAPS_API_KEY ? (
+              <div className="w-full h-full flex items-center justify-center p-6 bg-slate-100 dark:bg-slate-950">
+                <div className="max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-center space-y-2">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Chave do Google Maps não configurada
+                  </p>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    Configure a variável de ambiente VITE_GOOGLE_MAPS_API_KEY para exibir o mapa interativo.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <APIProvider
+                apiKey={MAPS_API_KEY}
+                language="pt-BR"
+                region="BR"
+                libraries={['marker', 'routes', 'places']}
+                onError={(err) => {
+                  console.warn('Google Maps APIProvider erro:', err);
+                  setMapRenderFailed(true);
+                }}
+              >
+                <MapErrorBoundary
+                  resetKey={mapRetryKey}
+                  onMapError={() => {
+                    const isQuota = Boolean(
+                      (window as unknown as { __gmpQuotaExceeded?: boolean })
+                        .__gmpQuotaExceeded
+                    );
+                    if (isQuota) {
+                      setQuotaExceeded(true);
+                    }
+                    setMapRenderFailed(true);
+                  }}
+                  fallback={
+                    <MapFallbackView
+                      quotaExceeded={quotaExceeded}
+                      devices={devices}
+                      safeZones={safeZones}
+                      myDevice={myDevice}
+                      alertDeviceIds={alertDeviceIds}
+                      onSelectDeviceId={(id) => setSelectedDeviceId(id)}
+                      onRequestLocationToDevice={(dev) =>
+                        void handleRequestLocationNow(dev)
+                      }
+                      requestingLocationDeviceId={requestingLocTargetId}
+                      onRetryMap={
+                        !quotaExceeded
+                          ? () => {
+                              setMapRenderFailed(false);
+                              setMapRetryKey((k) => k + 1);
+                            }
+                          : undefined
+                      }
+                    />
+                  }
+                >
+                  {!quotaExceeded && !mapRenderFailed ? (
+                    <FamilyMap
+                      theme={theme}
+                      devices={devices}
+                      safeZones={safeZones}
+                      myDevice={myDevice}
+                      selectedDeviceId={selectedDeviceId}
+                      alertDeviceIds={alertDeviceIds}
+                      onSelectDeviceId={(id) => {
+                        setSelectedDeviceId(id);
+                        if (id && devicesMap[id]) {
+                          setFocusTarget({
+                            lat: devicesMap[id].lat,
+                            lng: devicesMap[id].lng,
+                          });
+                        }
+                      }}
+                      focusTarget={focusTarget}
+                      mapPickingMode={mapPickingMode}
+                      onMapPickCoords={(coords) => {
+                        setDraftZoneCoords(coords);
+                        setMapPickingMode(false);
+                        setActiveTab('zones');
+                      }}
+                      draftZoneCoords={draftZoneCoords}
+                      draftZoneRadius={draftZoneRadius}
+                      routeTargetDevice={routeTargetDevice}
+                      onRequestRouteToDevice={setRouteTargetDevice}
+                      onRequestLocationToDevice={(dev) =>
+                        void handleRequestLocationNow(dev)
+                      }
+                      requestingLocationDeviceId={requestingLocTargetId}
+                      onMapUnavailable={() => {
+                        const isQuota = Boolean(
+                          (window as unknown as { __gmpQuotaExceeded?: boolean })
+                            .__gmpQuotaExceeded
+                        );
+                        if (isQuota) {
+                          setQuotaExceeded(true);
+                        }
+                        setMapRenderFailed(true);
+                      }}
+                      onMapLoaded={() => {
+                        const res = recordLocalMapLoad();
+                        if (res.incremented && circleRef.current) {
+                          void recordCircleMapLoad(circleRef.current, res.dateKey);
+                        }
+                      }}
+                      onCloseMap={() => setMapOpened(false)}
+                    />
+                  ) : (
+                    <MapFallbackView
+                      quotaExceeded={quotaExceeded}
+                      devices={devices}
+                      safeZones={safeZones}
+                      myDevice={myDevice}
+                      alertDeviceIds={alertDeviceIds}
+                      onSelectDeviceId={(id) => setSelectedDeviceId(id)}
+                      onRequestLocationToDevice={(dev) =>
+                        void handleRequestLocationNow(dev)
+                      }
+                      requestingLocationDeviceId={requestingLocTargetId}
+                      onRetryMap={
+                        !quotaExceeded
+                          ? () => {
+                              setMapRenderFailed(false);
+                              setMapRetryKey((k) => k + 1);
+                            }
+                          : undefined
+                      }
+                    />
+                  )}
+                </MapErrorBoundary>
+              </APIProvider>
+            )}
+          </main>
+        </div>
+
+        <nav
+          aria-label="Navegação inferior"
+          className="md:hidden shrink-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 z-30"
+        >
+          <div className="grid grid-cols-5 h-14">
+            <button
+              type="button"
+              onClick={() => setMobileDrawerOpen(false)}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                !mobileDrawerOpen
+                  ? 'text-blue-700 dark:text-blue-400'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <MapIcon className="w-4 h-4" />
+              <span>Mapa</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('devices');
+                setMobileDrawerOpen(true);
+              }}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                mobileDrawerOpen && activeTab === 'devices'
+                  ? 'text-blue-700 dark:text-blue-400'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <Smartphone className="w-4 h-4" />
+              <span>Aparelhos</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('zones');
+                setMobileDrawerOpen(true);
+              }}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                mobileDrawerOpen && activeTab === 'zones'
+                  ? 'text-blue-700 dark:text-blue-400'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <Shield className="w-4 h-4" />
+              <span>Zonas</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('history');
+                setMobileDrawerOpen(true);
+              }}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                mobileDrawerOpen && activeTab === 'history'
+                  ? 'text-blue-700 dark:text-blue-400'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <Clock className="w-4 h-4" />
+              <span>Histórico</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('privacy');
+                setMobileDrawerOpen(true);
+              }}
+              className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                mobileDrawerOpen && activeTab === 'privacy'
+                  ? 'text-blue-700 dark:text-blue-400'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <div className="relative">
+                <Lock className="w-4 h-4" />
+                {notifPermission !== 'granted' && (
+                  <span
+                    aria-label="Notificações não ativadas"
+                    className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white dark:ring-slate-900"
+                  />
+                )}
+              </div>
+              <span>Conta</span>
+            </button>
+          </div>
+        </nav>
+
+        <NotificationGuideModal
+          open={notifGuideOpen}
+          permission={notifPermission}
+          feedback={notifGuideFeedback}
+          onClose={() => setNotifGuideOpen(false)}
+          onVerifyPermission={() => void handleRequestNotifications()}
+        />
+
+        <OfflineIndicator />
+      </div>
+  );
+}

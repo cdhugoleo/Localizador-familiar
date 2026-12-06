@@ -1,0 +1,174 @@
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const root = process.cwd();
+const androidDir = path.join(root, 'android');
+const pkgJavaDir = path.join(
+  androidDir,
+  'app',
+  'src',
+  'main',
+  'java',
+  'com',
+  'segurancafamiliar',
+  'app'
+);
+const resRawDir = path.join(androidDir, 'app', 'src', 'main', 'res', 'raw');
+
+function run(cmd) {
+  console.log(`> ${cmd}`);
+  execSync(cmd, { stdio: 'inherit', cwd: root });
+}
+
+if (!fs.existsSync(path.join(root, 'dist'))) {
+  throw new Error('Pasta dist/ nao encontrada. Execute npm run build antes.');
+}
+
+if (!fs.existsSync(androidDir)) {
+  run('npx cap add android');
+}
+
+// 1. Copy Kotlin sources and remove default Java MainActivity.java
+fs.mkdirSync(pkgJavaDir, { recursive: true });
+const javaMain = path.join(pkgJavaDir, 'MainActivity.java');
+if (fs.existsSync(javaMain)) {
+  fs.unlinkSync(javaMain);
+}
+
+for (const ktFile of [
+  'MainActivity.kt',
+  'LocationForegroundService.kt',
+  'SocorroAlarmService.kt',
+]) {
+  fs.copyFileSync(
+    path.join(root, 'android-native', ktFile),
+    path.join(pkgJavaDir, ktFile)
+  );
+}
+
+// 2. Copy offline distress siren audio to res/raw/socorro_alarme.wav
+fs.mkdirSync(resRawDir, { recursive: true });
+fs.copyFileSync(
+  path.join(root, 'public', 'socorro-alarme.wav'),
+  path.join(resRawDir, 'socorro_alarme.wav')
+);
+
+// 3. Configure Kotlin Gradle plugin in android/build.gradle
+const rootGradlePath = path.join(androidDir, 'build.gradle');
+let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
+if (!rootGradle.includes('kotlin-gradle-plugin')) {
+  rootGradle = rootGradle.replace(
+    /dependencies\s*\{/,
+    `dependencies {\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21"`
+  );
+  fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
+}
+
+// 4. Configure kotlin-android + play-services-location + core-ktx in android/app/build.gradle
+const appGradlePath = path.join(androidDir, 'app', 'build.gradle');
+let appGradle = fs.readFileSync(appGradlePath, 'utf8');
+
+if (!appGradle.includes("apply plugin: 'kotlin-android'") && !appGradle.includes('kotlin-android')) {
+  appGradle = appGradle.replace(
+    "apply plugin: 'com.android.application'",
+    "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'"
+  );
+}
+
+const jvmTarget = appGradle.includes('VERSION_21')
+  ? '21'
+  : appGradle.includes('VERSION_17')
+    ? '17'
+    : '21';
+
+if (!appGradle.includes('kotlinOptions')) {
+  appGradle = appGradle.replace(
+    /android\s*\{/,
+    `android {\n    kotlinOptions {\n        jvmTarget = '${jvmTarget}'\n    }`
+  );
+}
+
+if (!appGradle.includes('play-services-location')) {
+  appGradle = appGradle.replace(
+    /dependencies\s*\{/,
+    `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation 'androidx.core:core-ktx:1.15.0'`
+  );
+}
+fs.writeFileSync(appGradlePath, appGradle, 'utf8');
+
+// 5. Merge permissions, lockscreen flags, services, and BootReceiver into Capacitor AndroidManifest.xml
+const manifestPath = path.join(
+  androidDir,
+  'app',
+  'src',
+  'main',
+  'AndroidManifest.xml'
+);
+let manifest = fs.readFileSync(manifestPath, 'utf8');
+
+const requiredPermissions = [
+  'android.permission.INTERNET',
+  'android.permission.ACCESS_NETWORK_STATE',
+  'android.permission.ACCESS_COARSE_LOCATION',
+  'android.permission.ACCESS_FINE_LOCATION',
+  'android.permission.ACCESS_BACKGROUND_LOCATION',
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_LOCATION',
+  'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
+  'android.permission.POST_NOTIFICATIONS',
+  'android.permission.WAKE_LOCK',
+  'android.permission.VIBRATE',
+  'android.permission.USE_FULL_SCREEN_INTENT',
+  'android.permission.RECEIVE_BOOT_COMPLETED',
+  'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+];
+
+const missingPerms = requiredPermissions
+  .filter((perm) => !manifest.includes(`android:name="${perm}"`))
+  .map((perm) => `    <uses-permission android:name="${perm}" />`)
+  .join('\n');
+
+if (missingPerms) {
+  manifest = manifest.replace('<application', `${missingPerms}\n\n    <application`);
+}
+
+if (!manifest.includes('android:showWhenLocked')) {
+  manifest = manifest.replace(
+    /<activity([\s\S]*?android:name="[^"]*MainActivity")/,
+    '<activity\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"$1'
+  );
+}
+
+if (!manifest.includes('LocationForegroundService')) {
+  const nativeComponents = `
+        <service
+            android:name=".LocationForegroundService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <service
+            android:name=".SocorroAlarmService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>`;
+  manifest = manifest.replace('</application>', nativeComponents);
+}
+
+fs.writeFileSync(manifestPath, manifest, 'utf8');
+
+// 6. Sync Capacitor web bundle and config
+run('npx cap sync android');
+console.log('Projeto Android configurado com sucesso!');

@@ -1,0 +1,528 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Default-Deny Safety Net (Pillar 4.1)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers (Phase 3) ---
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z0-9]{6}$');
+    }
+
+    function isValidHexColor(color) {
+      return color is string && color.size() == 7 && color.matches('^#[0-9A-Fa-f]{6}$');
+    }
+
+    function isValidDateKey(val) {
+      return val is string && val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+
+    function isBoundedUidList(listVal, maxLen) {
+      return listVal is list
+        && listVal.size() >= 1
+        && listVal.size() <= maxLen
+        && listVal[0] is string
+        && isValidId(listVal[0]);
+    }
+
+    function isBoundedIdList(listVal, maxLen) {
+      return listVal is list
+        && listVal.size() <= maxLen
+        && (listVal.size() == 0 || (listVal[0] is string && isValidId(listVal[0])));
+    }
+
+    function isCircleMember(circleId) {
+      return exists(/databases/$(database)/documents/circles/$(circleId))
+        && request.auth.uid in get(/databases/$(database)/documents/circles/$(circleId)).data.memberUids;
+    }
+
+    function isCircleOwner(circleId) {
+      return exists(/databases/$(database)/documents/circles/$(circleId))
+        && get(/databases/$(database)/documents/circles/$(circleId)).data.ownerId == request.auth.uid;
+    }
+
+    // --- Validation Blueprints (Pillar 2) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'circleId', 'consentGrantedAt', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && (!('circleId' in data) || (data.circleId is string && data.circleId.size() <= 128 && (data.circleId == '' || isValidId(data.circleId))))
+        && (!('consentGrantedAt' in data) || data.consentGrantedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamilyCircle(data, circleId) {
+      return data.keys().hasAll(['circleId', 'name', 'inviteCode', 'ownerId', 'memberUids', 'deviceIds', 'safeZoneIds', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['circleId', 'name', 'inviteCode', 'ownerId', 'memberUids', 'deviceIds', 'safeZoneIds', 'mapUsageDate', 'mapUsageCount', 'mapQuotaHitDate', 'createdAt', 'updatedAt'])
+        && data.circleId == circleId
+        && isValidId(data.circleId)
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 60
+        && isValidInviteCode(data.inviteCode)
+        && isValidId(data.ownerId)
+        && isBoundedUidList(data.memberUids, 15)
+        && isBoundedIdList(data.deviceIds, 20)
+        && isBoundedIdList(data.safeZoneIds, 20)
+        && (!('mapUsageDate' in data) || isValidDateKey(data.mapUsageDate))
+        && (!('mapUsageCount' in data) || (data.mapUsageCount is number && data.mapUsageCount >= 0 && data.mapUsageCount <= 100000))
+        && (!('mapQuotaHitDate' in data) || isValidDateKey(data.mapQuotaHitDate))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCircleInvite(data, inviteCode) {
+      return data.keys().hasAll(['inviteCode', 'circleId', 'circleName', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['inviteCode', 'circleId', 'circleName', 'ownerId', 'createdAt'])
+        && data.inviteCode == inviteCode
+        && isValidInviteCode(data.inviteCode)
+        && isValidId(data.circleId)
+        && data.circleName is string && data.circleName.size() >= 2 && data.circleName.size() <= 60
+        && data.ownerId == request.auth.uid
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFamilyDevice(data, circleId, deviceId) {
+      return data.keys().hasAll([
+          'deviceId', 'circleId', 'ownerUid', 'joinedWithCode', 'displayName',
+          'roleLabel', 'deviceName', 'avatarColor', 'isSimulated', 'sharingEnabled',
+          'lat', 'lng', 'accuracy', 'batteryLevel', 'isCharging', 'speedKmh',
+          'movementState', 'addressLabel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'deviceId', 'circleId', 'ownerUid', 'joinedWithCode', 'displayName',
+          'roleLabel', 'deviceName', 'avatarColor', 'isSimulated', 'sharingEnabled',
+          'lat', 'lng', 'accuracy', 'batteryLevel', 'isCharging', 'speedKmh',
+          'movementState', 'addressLabel', 'createdAt', 'updatedAt'
+        ])
+        && data.deviceId == deviceId
+        && data.circleId == circleId
+        && isValidId(data.deviceId)
+        && isValidId(data.circleId)
+        && isValidId(data.ownerUid)
+        && isValidInviteCode(data.joinedWithCode)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
+        && data.roleLabel is string && data.roleLabel.size() >= 1 && data.roleLabel.size() <= 30
+        && data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 50
+        && isValidHexColor(data.avatarColor)
+        && data.isSimulated is bool
+        && data.sharingEnabled is bool
+        && data.isCharging is bool
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && data.accuracy is number && data.accuracy >= 0 && data.accuracy <= 100000
+        && data.batteryLevel is number && data.batteryLevel >= 0 && data.batteryLevel <= 100
+        && data.speedKmh is number && data.speedKmh >= 0 && data.speedKmh <= 500
+        && data.movementState in ['moving', 'stationary', 'paused']
+        && data.addressLabel is string && data.addressLabel.size() <= 140
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSafeZone(data, circleId, zoneId) {
+      return data.keys().hasAll([
+          'zoneId', 'circleId', 'createdByUid', 'name', 'category',
+          'lat', 'lng', 'radiusMeters', 'color', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'zoneId', 'circleId', 'createdByUid', 'name', 'category',
+          'lat', 'lng', 'radiusMeters', 'color', 'createdAt', 'updatedAt'
+        ])
+        && data.zoneId == zoneId
+        && data.circleId == circleId
+        && isValidId(data.zoneId)
+        && isValidId(data.circleId)
+        && isValidId(data.createdByUid)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 50
+        && data.category in ['home', 'school', 'work', 'other']
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && data.radiusMeters is number && data.radiusMeters >= 50 && data.radiusMeters <= 5000
+        && isValidHexColor(data.color)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFamilyCheckIn(data, circleId, checkInId) {
+      return data.keys().hasAll([
+          'checkInId', 'circleId', 'authorUid', 'deviceId', 'memberName',
+          'deviceName', 'type', 'message', 'lat', 'lng', 'circleMemberUids', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'checkInId', 'circleId', 'authorUid', 'deviceId', 'memberName',
+          'deviceName', 'type', 'targetDeviceId', 'message', 'lat', 'lng', 'circleMemberUids', 'createdAt',
+          'acknowledgedByUid', 'acknowledgedByName', 'acknowledgedAt'
+        ])
+        && data.checkInId == checkInId
+        && data.circleId == circleId
+        && isValidId(data.checkInId)
+        && isValidId(data.circleId)
+        && isValidId(data.authorUid)
+        && isValidId(data.deviceId)
+        && data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 50
+        && data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 50
+        && data.type in ['checkin', 'attention', 'zone_entry', 'location_request']
+        && (!('targetDeviceId' in data) || isValidId(data.targetDeviceId))
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 160
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && isBoundedUidList(data.circleMemberUids, 15)
+        && data.createdAt is timestamp
+        && (!('acknowledgedByUid' in data) || isValidId(data.acknowledgedByUid))
+        && (!('acknowledgedByName' in data) || (data.acknowledgedByName is string && data.acknowledgedByName.size() >= 1 && data.acknowledgedByName.size() <= 50))
+        && (!('acknowledgedAt' in data) || data.acknowledgedAt is timestamp);
+    }
+
+    function isValidPushSubscription(data, circleId, deviceId) {
+      return data.keys().hasAll([
+          'deviceId', 'circleId', 'ownerUid', 'endpoint', 'p256dh', 'auth', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'deviceId', 'circleId', 'ownerUid', 'endpoint', 'p256dh', 'auth', 'createdAt', 'updatedAt'
+        ])
+        && data.deviceId == deviceId
+        && data.circleId == circleId
+        && isValidId(data.deviceId)
+        && isValidId(data.circleId)
+        && isValidId(data.ownerUid)
+        && data.endpoint is string && data.endpoint.size() >= 12 && data.endpoint.size() <= 1024 && data.endpoint.matches('^https://.*')
+        && data.p256dh is string && data.p256dh.size() >= 16 && data.p256dh.size() <= 256
+        && data.auth is string && data.auth.size() >= 8 && data.auth.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /users/{userId} (PII Isolated to Owner) ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'circleId', 'consentGrantedAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // --- Collection: /circleInvites/{inviteCode} (Exact-code lookup only, no list) ---
+    match /circleInvites/{inviteCode} {
+      allow get: if isSignedIn() && isValidInviteCode(inviteCode);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidInviteCode(inviteCode)
+        && isValidCircleInvite(incoming(), inviteCode)
+        && incoming().createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/circles/$(incoming().circleId));
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidInviteCode(inviteCode)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection: /circles/{circleId} ---
+    match /circles/{circleId} {
+      allow get: if isSignedIn()
+        && isValidId(circleId)
+        && (resource == null || request.auth.uid in existing().memberUids);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(circleId)
+        && isValidFamilyCircle(incoming(), circleId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().memberUids.size() == 1
+        && incoming().memberUids[0] == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/circleInvites/$(incoming().inviteCode));
+
+      allow update: if isSignedIn()
+        && isValidId(circleId)
+        && isValidFamilyCircle(incoming(), circleId)
+        && incoming().circleId == existing().circleId
+        && incoming().ownerId == existing().ownerId
+        && incoming().inviteCode == existing().inviteCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner renames circle
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+          ) ||
+          // Action 2: New member joins circle using verified inviteCode
+          (
+            !(request.auth.uid in existing().memberUids)
+            && incoming().memberUids.size() == existing().memberUids.size() + 1
+            && incoming().memberUids.hasAll(existing().memberUids)
+            && request.auth.uid in incoming().memberUids
+            && incoming().deviceIds.size() == existing().deviceIds.size() + 1
+            && incoming().deviceIds.hasAll(existing().deviceIds)
+            && request.auth.uid in incoming().deviceIds
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'deviceIds', 'updatedAt'])
+            && existsAfter(/databases/$(database)/documents/circles/$(circleId)/members/$(request.auth.uid))
+            && getAfter(/databases/$(database)/documents/circles/$(circleId)/members/$(request.auth.uid)).data.joinedWithCode == existing().inviteCode
+          ) ||
+          // Action 3: Existing member leaves circle (removes self from memberUids & deviceIds)
+          (
+            request.auth.uid in existing().memberUids
+            && existing().ownerId != request.auth.uid
+            && !(request.auth.uid in incoming().memberUids)
+            && existing().memberUids.hasAll(incoming().memberUids)
+            && incoming().memberUids.size() == existing().memberUids.size() - 1
+            && existing().deviceIds.hasAll(incoming().deviceIds)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'deviceIds', 'updatedAt'])
+          ) ||
+          // Action 4: Existing member adds/removes a device ID (bounded <= 20)
+          (
+            request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['deviceIds', 'updatedAt'])
+          ) ||
+          // Action 5: Existing member adds/removes a safeZone ID (bounded <= 20)
+          (
+            request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['safeZoneIds', 'updatedAt'])
+          ) ||
+          // Action 6: Existing member records daily map load or quota-reached date
+          (
+            request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mapUsageDate', 'mapUsageCount', 'mapQuotaHitDate', 'updatedAt'])
+            && (
+              !('mapUsageCount' in incoming()) ||
+              (
+                'mapUsageDate' in incoming() &&
+                (
+                  (!('mapUsageCount' in existing()) && incoming().mapUsageCount == 1) ||
+                  ('mapUsageDate' in existing() && incoming().mapUsageDate != existing().mapUsageDate && incoming().mapUsageCount == 1) ||
+                  ('mapUsageCount' in existing() && incoming().mapUsageCount == existing().mapUsageCount) ||
+                  ('mapUsageCount' in existing() && incoming().mapUsageCount == existing().mapUsageCount + 1)
+                )
+              )
+            )
+          )
+        );
+      allow delete: if isSignedIn()
+        && isValidId(circleId)
+        && existing().ownerId == request.auth.uid
+        && existing().memberUids.size() == 1;
+
+      // --- Subcollection: /circles/{circleId}/members/{deviceId} ---
+      match /members/{deviceId} {
+        allow get: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && (resource == null || isCircleMember(circleId));
+        allow list: if false;
+        allow create: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && isValidFamilyDevice(incoming(), circleId, deviceId)
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            (
+              // Joining member creating their own primary device (deviceId == uid)
+              deviceId == request.auth.uid
+              && existsAfter(/databases/$(database)/documents/circles/$(circleId))
+              && incoming().joinedWithCode == getAfter(/databases/$(database)/documents/circles/$(circleId)).data.inviteCode
+              && request.auth.uid in getAfter(/databases/$(database)/documents/circles/$(circleId)).data.memberUids
+            ) ||
+            (
+              // Existing circle member adding an additional/simulated device
+              isCircleMember(circleId)
+              && incoming().joinedWithCode == get(/databases/$(database)/documents/circles/$(circleId)).data.inviteCode
+              && deviceId in getAfter(/databases/$(database)/documents/circles/$(circleId)).data.deviceIds
+            )
+          );
+
+        allow update: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && isValidFamilyDevice(incoming(), circleId, deviceId)
+          && isCircleMember(circleId)
+          && existing().ownerUid == request.auth.uid
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().deviceId == existing().deviceId
+          && incoming().circleId == existing().circleId
+          && incoming().joinedWithCode == existing().joinedWithCode
+          && incoming().isSimulated == existing().isSimulated
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action A: Telemetry & live GPS location update
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lat', 'lng', 'accuracy', 'batteryLevel', 'isCharging',
+              'speedKmh', 'movementState', 'addressLabel', 'sharingEnabled', 'updatedAt'
+            ]) ||
+            // Action B: Profile metadata update (name, role, device name, color)
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'roleLabel', 'deviceName', 'avatarColor', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && isCircleMember(circleId)
+          && (existing().ownerUid == request.auth.uid || isCircleOwner(circleId));
+      }
+
+      // --- Subcollection: /circles/{circleId}/safeZones/{zoneId} ---
+      match /safeZones/{zoneId} {
+        allow get: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(zoneId)
+          && (resource == null || isCircleMember(circleId));
+        allow list: if false;
+        allow create: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(zoneId)
+          && isValidSafeZone(incoming(), circleId, zoneId)
+          && isCircleMember(circleId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && zoneId in getAfter(/databases/$(database)/documents/circles/$(circleId)).data.safeZoneIds;
+
+        allow update: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(zoneId)
+          && isValidSafeZone(incoming(), circleId, zoneId)
+          && isCircleMember(circleId)
+          && (existing().createdByUid == request.auth.uid || isCircleOwner(circleId))
+          && incoming().zoneId == existing().zoneId
+          && incoming().circleId == existing().circleId
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'category', 'lat', 'lng', 'radiusMeters', 'color', 'updatedAt'
+          ]);
+
+        allow delete: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(zoneId)
+          && isCircleMember(circleId)
+          && (existing().createdByUid == request.auth.uid || isCircleOwner(circleId));
+      }
+
+      // --- Subcollection: /circles/{circleId}/checkIns/{checkInId} ---
+      match /checkIns/{checkInId} {
+        allow get: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(checkInId)
+          && isCircleMember(circleId);
+        // Pillar 8: Secure List Query using resource.data without get()/exists()
+        allow list: if isSignedIn()
+          && request.auth.uid in resource.data.circleMemberUids;
+        allow create: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(checkInId)
+          && isValidFamilyCheckIn(incoming(), circleId, checkInId)
+          && isCircleMember(circleId)
+          && incoming().authorUid == request.auth.uid
+          && request.auth.uid in incoming().circleMemberUids
+          && incoming().createdAt == request.time
+          && !('acknowledgedByUid' in incoming())
+          && !('acknowledgedByName' in incoming())
+          && !('acknowledgedAt' in incoming());
+        allow update: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(checkInId)
+          && isValidFamilyCheckIn(incoming(), circleId, checkInId)
+          && isCircleMember(circleId)
+          && existing().type in ['attention', 'location_request']
+          && !('acknowledgedAt' in existing())
+          && incoming().checkInId == existing().checkInId
+          && incoming().circleId == existing().circleId
+          && incoming().authorUid == existing().authorUid
+          && incoming().deviceId == existing().deviceId
+          && incoming().memberName == existing().memberName
+          && incoming().deviceName == existing().deviceName
+          && incoming().type == existing().type
+          && incoming().message == existing().message
+          && incoming().lat == existing().lat
+          && incoming().lng == existing().lng
+          && incoming().circleMemberUids == existing().circleMemberUids
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['acknowledgedByUid', 'acknowledgedByName', 'acknowledgedAt'])
+          && incoming().acknowledgedByUid == request.auth.uid
+          && incoming().acknowledgedAt == request.time;
+        allow delete: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(checkInId)
+          && isCircleMember(circleId)
+          && (existing().authorUid == request.auth.uid || isCircleOwner(circleId));
+      }
+
+      // --- Subcollection: /circles/{circleId}/pushSubscriptions/{deviceId} ---
+      match /pushSubscriptions/{deviceId} {
+        allow get: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && (resource == null || isCircleMember(circleId));
+        allow list: if false;
+        allow create: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && isValidPushSubscription(incoming(), circleId, deviceId)
+          && isCircleMember(circleId)
+          && deviceId == request.auth.uid
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && isValidPushSubscription(incoming(), circleId, deviceId)
+          && isCircleMember(circleId)
+          && existing().ownerUid == request.auth.uid
+          && incoming().ownerUid == existing().ownerUid
+          && incoming().deviceId == existing().deviceId
+          && incoming().circleId == existing().circleId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['endpoint', 'p256dh', 'auth', 'updatedAt']);
+        allow delete: if isSignedIn()
+          && isValidId(circleId)
+          && isValidId(deviceId)
+          && isCircleMember(circleId)
+          && (existing().ownerUid == request.auth.uid || isCircleOwner(circleId));
+      }
+    }
+  }
+}
