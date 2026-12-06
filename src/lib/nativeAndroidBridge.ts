@@ -29,6 +29,7 @@ export interface SegurancaFamiliarAndroidInterface {
   refreshAuthToken?: (idToken: string) => void;
   startDistressAlarm?: (payloadJson: string) => void;
   stopDistressAlarm?: () => void;
+  startGoogleLogin?: () => void;
   isNativeApk?: () => boolean;
 }
 
@@ -36,6 +37,7 @@ declare global {
   interface Window {
     SegurancaFamiliarAndroid?: SegurancaFamiliarAndroidInterface;
     __sfOnNativeLocation?: (payloadJson: string) => void;
+    __sfOnNativeGoogleAuth?: (payloadJson: string) => void;
   }
 }
 
@@ -52,6 +54,87 @@ export function isRunningInsideNativeAndroidApk(): boolean {
   } catch {
     return true;
   }
+}
+
+export function startNativeApkGoogleLogin(): Promise<{
+  idToken?: string;
+  accessToken?: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const bridge = getBridge();
+    if (!bridge?.startGoogleLogin) {
+      reject(new Error('Login nativo indisponível nesta versão do APK.'));
+      return;
+    }
+
+    let settled = false;
+    let cancelTimer: number | null = null;
+    let timeoutTimer: number | null = null;
+
+    const cleanup = () => {
+      if (cancelTimer !== null) window.clearTimeout(cancelTimer);
+      if (timeoutTimer !== null) window.clearTimeout(timeoutTimer);
+      window.removeEventListener('focus', handleFocusBack);
+      delete window.__sfOnNativeGoogleAuth;
+    };
+
+    const handleFocusBack = () => {
+      if (settled) return;
+      if (cancelTimer !== null) window.clearTimeout(cancelTimer);
+      cancelTimer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('Login cancelado antes de concluir.'));
+      }, 2000);
+    };
+
+    window.__sfOnNativeGoogleAuth = (payloadJson: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        const parsed = JSON.parse(payloadJson) as {
+          idToken?: string;
+          accessToken?: string;
+          error?: string;
+        };
+        if (parsed.error) {
+          reject(new Error(parsed.error));
+          return;
+        }
+        if (!parsed.idToken && !parsed.accessToken) {
+          reject(new Error('Credencial Google não recebida.'));
+          return;
+        }
+        resolve({
+          idToken: parsed.idToken || undefined,
+          accessToken: parsed.accessToken || undefined,
+        });
+      } catch {
+        reject(new Error('Resposta inválida do login Google.'));
+      }
+    };
+
+    timeoutTimer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('Tempo esgotado aguardando o login Google.'));
+    }, 180_000);
+
+    window.addEventListener('focus', handleFocusBack);
+
+    try {
+      bridge.startGoogleLogin();
+    } catch {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(new Error('Não foi possível abrir o login Google.'));
+      }
+    }
+  });
 }
 
 export function syncNativeBackgroundLocation(

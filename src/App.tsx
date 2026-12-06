@@ -2,10 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { APIProvider } from '@vis.gl/react-google-maps';
 import {
   getRedirectResult,
+  GoogleAuthProvider,
   onAuthStateChanged,
   onIdTokenChanged,
+  signInWithCredential,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   User,
 } from 'firebase/auth';
@@ -68,6 +69,7 @@ import {
 import {
   isRunningInsideNativeAndroidApk,
   refreshNativeAndroidAuthToken,
+  startNativeApkGoogleLogin,
   startNativeDistressAlarm,
   subscribeNativeLocationUpdates,
   syncNativeBackgroundLocation,
@@ -169,6 +171,8 @@ export default function App() {
   const { theme, setTheme } = useTheme();
 
   const [leavingCircle, setLeavingCircle] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
 
   // Pedido de Socorro instant dispatch & global acknowledgment state
   const [distressSending, setDistressSending] = useState(false);
@@ -1372,14 +1376,28 @@ export default function App() {
   );
 
   const handleGoogleLogin = async () => {
+    setLoginError(null);
+    setLoginBusy(true);
     try {
       if (isRunningInsideNativeAndroidApk()) {
-        await signInWithRedirect(auth, googleProvider);
+        const tokens = await startNativeApkGoogleLogin();
+        const credential = GoogleAuthProvider.credential(
+          tokens.idToken ?? null,
+          tokens.accessToken ?? null
+        );
+        await signInWithCredential(auth, credential);
         return;
       }
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível concluir o login Google.';
+      setLoginError(msg);
       console.error('Erro no login Google:', err);
+    } finally {
+      setLoginBusy(false);
     }
   };
 
@@ -1601,6 +1619,8 @@ export default function App() {
         <AuthOnboarding
           user={user}
           authLoading={!authReady}
+          loginBusy={loginBusy}
+          loginError={loginError}
           onGoogleLogin={handleGoogleLogin}
           onSignOut={handleSignOut}
           onCircleReady={() => {

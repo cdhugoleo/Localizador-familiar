@@ -17,6 +17,8 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface AuthOnboardingProps {
   user: User | null;
   authLoading: boolean;
+  loginBusy?: boolean;
+  loginError?: string | null;
   onGoogleLogin: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onCircleReady: (circleId: string) => void;
@@ -26,6 +28,8 @@ interface AuthOnboardingProps {
 export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   user,
   authLoading,
+  loginBusy = false,
+  loginError = null,
   onGoogleLogin,
   onSignOut,
   onCircleReady,
@@ -119,10 +123,11 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
           </nav>
           <button
             type="button"
+            disabled={loginBusy}
             onClick={() => void onGoogleLogin()}
-            className="px-3.5 py-2 text-xs sm:text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            className="px-3.5 py-2 text-xs sm:text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
-            Entrar com Google
+            {loginBusy ? 'Conectando...' : 'Entrar com Google'}
           </button>
         </header>
 
@@ -141,14 +146,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
             <div className="pt-1 flex flex-wrap items-center gap-2.5 sm:gap-3">
               <button
                 type="button"
+                disabled={loginBusy}
                 onClick={() => void onGoogleLogin()}
-                className="inline-flex items-center gap-2 px-4 sm:px-6 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-4 sm:px-6 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Users className="w-4 h-4" />
-                Acessar com conta Google
+                {loginBusy ? 'Conectando conta...' : 'Acessar com conta Google'}
               </button>
               <PWAInstallButton />
             </div>
+            {loginError && (
+              <p
+                role="alert"
+                className="text-xs sm:text-sm text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2 max-w-xl"
+              >
+                {loginError}
+              </p>
+            )}
           </div>
 
           <div

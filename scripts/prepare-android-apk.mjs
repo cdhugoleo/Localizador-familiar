@@ -98,7 +98,7 @@ if (!appGradle.includes('compileOptions')) {
 if (!appGradle.includes('play-services-location')) {
   appGradle = appGradle.replace(
     /dependencies\s*\{/,
-    `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation "androidx.core:core-ktx:$androidxCoreVersion"`
+    `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation 'androidx.browser:browser:1.8.0'\n    implementation "androidx.core:core-ktx:$androidxCoreVersion"`
   );
 }
 fs.writeFileSync(appGradlePath, appGradle, 'utf8');
@@ -144,6 +144,18 @@ if (!manifest.includes('android:showWhenLocked')) {
     /<activity([\s\S]*?android:name="[^"]*MainActivity")/,
     '<activity\n            android:showWhenLocked="true"\n            android:turnScreenOn="true"$1'
   );
+}
+
+if (!manifest.includes('android:host="auth-return"')) {
+  const authReturnFilter = `
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="com.segurancafamiliar.app" android:host="auth-return" />
+            </intent-filter>
+        </activity>`;
+  manifest = manifest.replace('</activity>', authReturnFilter);
 }
 
 if (!manifest.includes('LocationForegroundService')) {
