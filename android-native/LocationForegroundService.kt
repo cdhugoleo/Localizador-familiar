@@ -181,7 +181,7 @@ class LocationForegroundService : Service() {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
             if (conn.responseCode !in 200..299) {
                 conn.disconnect()
-                return null
+                return@runCatching null
             }
             val raw = conn.inputStream.bufferedReader().use { it.readText() }
             conn.disconnect()
@@ -334,9 +334,9 @@ class LocationForegroundService : Service() {
                     raw = retried.second
                 }
             }
-            if (code !in 200..299 || raw.isNullOrBlank()) return
+            val safeRaw = raw?.takeIf { it.isNotBlank() && code in 200..299 } ?: return@runCatching
 
-            val arr = JSONArray(raw)
+            val arr = JSONArray(safeRaw)
             var hasActiveIncomingDistress = false
             val nowMs = System.currentTimeMillis()
             val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {

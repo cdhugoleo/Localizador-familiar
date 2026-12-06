@@ -54,35 +54,41 @@ fs.copyFileSync(
   path.join(resRawDir, 'socorro_alarme.wav')
 );
 
-// 3. Configure Kotlin Gradle plugin in android/build.gradle
+// 3. Configure Kotlin 1.9.25 (matching Capacitor 7 kotlin-bom) in android/build.gradle
 const rootGradlePath = path.join(androidDir, 'build.gradle');
 let rootGradle = fs.readFileSync(rootGradlePath, 'utf8');
+if (!rootGradle.includes('kotlin_version')) {
+  rootGradle = rootGradle.replace(
+    /buildscript\s*\{/,
+    `buildscript {\n    ext.kotlin_version = '1.9.25'`
+  );
+}
 if (!rootGradle.includes('kotlin-gradle-plugin')) {
   rootGradle = rootGradle.replace(
     /dependencies\s*\{/,
-    `dependencies {\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21"`
+    `dependencies {\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"`
   );
-  fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
 }
+fs.writeFileSync(rootGradlePath, rootGradle, 'utf8');
 
-// 4. Configure kotlin-android + play-services-location + core-ktx in android/app/build.gradle
+// 4. Configure kotlin-android, matching Java 21 compileOptions + kotlinOptions, and play-services-location
 const appGradlePath = path.join(androidDir, 'app', 'build.gradle');
 let appGradle = fs.readFileSync(appGradlePath, 'utf8');
 
-if (!appGradle.includes("apply plugin: 'kotlin-android'") && !appGradle.includes('kotlin-android')) {
+if (!appGradle.includes('kotlin-android')) {
   appGradle = appGradle.replace(
     "apply plugin: 'com.android.application'",
     "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'"
   );
 }
 
-const jvmTarget = appGradle.includes('VERSION_21')
-  ? '21'
-  : appGradle.includes('VERSION_17')
-    ? '17'
-    : '21';
-
-if (!appGradle.includes('kotlinOptions')) {
+if (!appGradle.includes('compileOptions')) {
+  appGradle = appGradle.replace(
+    /android\s*\{/,
+    `android {\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_21\n        targetCompatibility JavaVersion.VERSION_21\n    }\n    kotlinOptions {\n        jvmTarget = '21'\n    }`
+  );
+} else if (!appGradle.includes('kotlinOptions')) {
+  const jvmTarget = appGradle.includes('VERSION_17') ? '17' : '21';
   appGradle = appGradle.replace(
     /android\s*\{/,
     `android {\n    kotlinOptions {\n        jvmTarget = '${jvmTarget}'\n    }`
@@ -92,7 +98,7 @@ if (!appGradle.includes('kotlinOptions')) {
 if (!appGradle.includes('play-services-location')) {
   appGradle = appGradle.replace(
     /dependencies\s*\{/,
-    `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation 'androidx.core:core-ktx:1.15.0'`
+    `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation "androidx.core:core-ktx:$androidxCoreVersion"`
   );
 }
 fs.writeFileSync(appGradlePath, appGradle, 'utf8');

@@ -28,7 +28,7 @@ Este projeto já inclui o fluxo automático em `.github/workflows/build-apk.yml`
 ```bash
 npm install --legacy-peer-deps
 npm run build
-npm install --no-save @capacitor/core@^7.0.0 @capacitor/cli@^7.0.0 @capacitor/android@^7.0.0
+npm install --no-save --legacy-peer-deps @capacitor/core@^7.0.0 @capacitor/cli@^7.0.0 @capacitor/android@^7.0.0
 node scripts/prepare-android-apk.mjs
 npx cap open android
 ```

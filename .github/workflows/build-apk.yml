@@ -37,7 +37,7 @@ jobs:
         run: npm run build
 
       - name: Instalar Capacitor Android
-        run: npm install --no-save @capacitor/core@^7.0.0 @capacitor/cli@^7.0.0 @capacitor/android@^7.0.0
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@^7.0.0 @capacitor/cli@^7.0.0 @capacitor/android@^7.0.0
 
       - name: Integrar serviços nativos de localização e alarme
         run: node scripts/prepare-android-apk.mjs
