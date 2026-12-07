@@ -7,6 +7,9 @@ on:
       - main
       - master
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -36,7 +39,25 @@ jobs:
       - name: Gerar build web de produção
         env:
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_APP_BUILD_NUMBER: ${{ github.run_number }}
         run: npm run build
+
+      - name: Gerar pacote de atualização OTA (web-bundle.zip e version.json)
+        run: |
+          python3 -c "import os, zipfile; z=zipfile.ZipFile('web-bundle.zip','w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f), os.path.relpath(os.path.join(r,f),'dist')) for r,_,fs in os.walk('dist') for f in fs]; z.close()"
+          node -e '
+            const fs = require("fs");
+            const kt = fs.readFileSync("android-native/MainActivity.kt", "utf8");
+            const m = kt.match(/NATIVE_VERSION\s*=\s*(\d+)/);
+            const nativeVersion = m ? Number(m[1]) : 2;
+            fs.writeFileSync("version.json", JSON.stringify({
+              bundleVersion: String(process.env.GITHUB_RUN_NUMBER || "1"),
+              nativeVersion,
+              commit: process.env.GITHUB_SHA || "",
+              updatedAt: new Date().toISOString()
+            }, null, 2));
+          '
 
       - name: Instalar Capacitor Android
         run: npm install --no-save --legacy-peer-deps @capacitor/core@^7.0.0 @capacitor/cli@^7.0.0 @capacitor/android@^7.0.0
@@ -53,7 +74,18 @@ jobs:
       - name: Preparar arquivo SegurancaFamiliar.apk
         run: cp android/app/build/outputs/apk/debug/app-debug.apk SegurancaFamiliar.apk
 
-      - name: Disponibilizar APK para download
+      - name: Publicar atualização direta no GitHub Release (latest-apk)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest-apk >/dev/null 2>&1; then
+            gh release edit latest-apk --title "Segurança Familiar - Build ${GITHUB_RUN_NUMBER}" --notes "Atualização automática da build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA})."
+            gh release upload latest-apk SegurancaFamiliar.apk web-bundle.zip version.json --clobber
+          else
+            gh release create latest-apk SegurancaFamiliar.apk web-bundle.zip version.json --target "${GITHUB_SHA}" --title "Segurança Familiar - Build ${GITHUB_RUN_NUMBER}" --notes "Atualização automática da build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA})."
+          fi
+
+      - name: Disponibilizar APK para download nos Artifacts
         uses: actions/upload-artifact@v5
         with:
           name: SegurancaFamiliar-APK

@@ -5,6 +5,7 @@ import {
   BellOff,
   Check,
   Copy,
+  Download,
   LocateFixed,
   LogOut,
   Map as MapIcon,
@@ -25,6 +26,14 @@ import {
   getQuotaResetTimeLocal,
   type LocalMapUsageState,
 } from '../lib/mapUsage';
+import {
+  getNativeAppVersionInfo,
+  isRunningInsideNativeAndroidApk,
+  subscribeNativeUpdateStatus,
+  triggerNativeAppUpdate,
+  type NativeAppVersionInfo,
+  type NativeUpdateStatus,
+} from '../lib/nativeAndroidBridge';
 import {
   type NotifPermissionState,
   showTestNotification,
@@ -90,12 +99,75 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
   const [localMapUsage, setLocalMapUsage] = useState<LocalMapUsageState>(() =>
     getLocalMapUsage()
   );
+  const isNativeApk = isRunningInsideNativeAndroidApk();
+  const configuredGithubRepo = (import.meta.env.VITE_GITHUB_REPO ?? '').trim();
+  const currentBuildNumber =
+    (import.meta.env.VITE_APP_BUILD_NUMBER ?? '').trim() || '1';
+  const [customGithubRepo, setCustomGithubRepo] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('sf_github_repo') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [nativeVersionInfo, setNativeVersionInfo] =
+    useState<NativeAppVersionInfo | null>(() => getNativeAppVersionInfo());
+  const [updateStatus, setUpdateStatus] = useState<NativeUpdateStatus | null>(
+    null
+  );
 
   useEffect(() => {
     const refresh = () => setLocalMapUsage(getLocalMapUsage());
     window.addEventListener('sf-map-usage-updated', refresh);
     return () => window.removeEventListener('sf-map-usage-updated', refresh);
   }, []);
+
+  useEffect(() => {
+    if (!isNativeApk) return;
+    setNativeVersionInfo(getNativeAppVersionInfo());
+    return subscribeNativeUpdateStatus((status) => {
+      setUpdateStatus(status);
+      if (status.state === 'applied' || status.state === 'up_to_date') {
+        setNativeVersionInfo(getNativeAppVersionInfo());
+      }
+    });
+  }, [isNativeApk]);
+
+  const effectiveGithubRepo = configuredGithubRepo || customGithubRepo.trim();
+  const isUpdatingApp =
+    updateStatus?.state === 'checking' || updateStatus?.state === 'downloading';
+  const activeBundleDisplay =
+    (nativeVersionInfo?.otaVersion && nativeVersionInfo.otaVersion.trim()) ||
+    currentBuildNumber;
+
+  const handleCheckForAppUpdate = () => {
+    if (!effectiveGithubRepo) {
+      setUpdateStatus({
+        state: 'error',
+        message:
+          'Informe o repositório GitHub (ex.: seu-usuario/seguranca-familiar) antes de verificar atualizações.',
+      });
+      return;
+    }
+    if (!configuredGithubRepo) {
+      try {
+        window.localStorage.setItem('sf_github_repo', effectiveGithubRepo);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    const started = triggerNativeAppUpdate(
+      effectiveGithubRepo,
+      activeBundleDisplay
+    );
+    if (!started) {
+      setUpdateStatus({
+        state: 'error',
+        message:
+          'Esta versão do APK ainda não possui o atualizador integrado. Instale a nova compilação gerada no GitHub.',
+      });
+    }
+  };
 
   const todayQuotaKey = getMapsQuotaDateKey();
   const circleMapCount =
@@ -343,7 +415,7 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
               </button>
             </div>
 
-            {wakeLockSupported && (
+            {wakeLockSupported && !isNativeApk && (
               <div className="flex items-start justify-between gap-3 pt-1">
                 <div className="space-y-0.5">
                   <p className="text-xs font-medium text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
@@ -375,7 +447,9 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
             )}
 
             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Importante: navegadores e PWAs no Android e iPhone bloqueiam a leitura do GPS quando o aplicativo é fechado ou suspenso pelo sistema. Para atualizações automáticas a cada 1 minuto, mantenha o app aberto (ou ative "Manter tela ativa" acima); se estiver fechado, tocar na notificação "Solicitar posição" abre o app e envia na hora.
+              {isNativeApk
+                ? 'Modo aplicativo Android ativo: a localização continua sendo enviada em segundo plano a cada 1 minuto mesmo com a tela bloqueada ou outro app aberto.'
+                : 'Importante: navegadores e PWAs no Android e iPhone bloqueiam a leitura do GPS quando o aplicativo é fechado ou suspenso pelo sistema. Para atualizações automáticas a cada 1 minuto, mantenha o app aberto (ou ative "Manter tela ativa" acima); se estiver fechado, tocar na notificação "Solicitar posição" abre o app e envia na hora.'}
             </p>
           </div>
         )}
@@ -402,7 +476,9 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
             {notifPermission === 'granted'
               ? 'Alertas urgentes de Pedido de Socorro e avisos de Check-in ativados neste aparelho.'
               : notifPermission === 'denied'
-                ? 'Notificações bloqueadas no navegador. Libere nas configurações do celular para receber alertas mesmo com o app fechado.'
+                ? isNativeApk
+                  ? 'Notificações bloqueadas nas permissões do Android. Libere para receber alertas mesmo com o aplicativo fechado.'
+                  : 'Notificações bloqueadas no navegador. Libere nas configurações do celular para receber alertas mesmo com o app fechado.'
                 : notifPermission === 'unsupported'
                   ? 'Notificações do sistema indisponíveis neste navegador.'
                   : 'Ative para receber alertas urgentes de Socorro e avisos de Check-in na barra do celular.'}
@@ -431,6 +507,16 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
             >
               <Bell className="w-3.5 h-3.5" />
               Ativar agora
+            </button>
+          )}
+          {isNativeApk && notifPermission === 'denied' && (
+            <button
+              type="button"
+              onClick={() => void onRequestNotifications()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              Liberar no Android
             </button>
           )}
           {(notifPermission === 'denied' || notifPermission === 'unsupported') && (
@@ -497,6 +583,76 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
       </div>
 
       <PWAInstallButton variant="card" />
+
+      {isNativeApk && (
+        <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Atualização do aplicativo
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Baixe melhorias direto pelo celular sem precisar desinstalar nos aparelhos da família
+              </p>
+            </div>
+            <span className="px-2 py-0.5 text-[11px] font-mono font-semibold rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 whitespace-nowrap shrink-0">
+              Build {activeBundleDisplay}
+            </span>
+          </div>
+
+          <p className="text-[11px] text-slate-600 dark:text-slate-300 font-mono">
+            Nativo Android v{nativeVersionInfo?.nativeVersion ?? 2}
+            {nativeVersionInfo?.otaActive ? ' · Atualização direta ativa' : ''}
+          </p>
+
+          {!configuredGithubRepo && (
+            <div>
+              <label
+                htmlFor="sf-github-repo-input"
+                className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1"
+              >
+                Repositório GitHub (usuario/repositorio)
+              </label>
+              <input
+                id="sf-github-repo-input"
+                type="text"
+                value={customGithubRepo}
+                onChange={(e) => setCustomGithubRepo(e.target.value)}
+                placeholder="ex.: seu-usuario/seguranca-familiar"
+                className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+          )}
+
+          <button
+            type="button"
+            disabled={isUpdatingApp}
+            onClick={handleCheckForAppUpdate}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
+          >
+            {isUpdatingApp ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            {isUpdatingApp ? 'Verificando e baixando...' : 'Atualizar aplicativo'}
+          </button>
+
+          {updateStatus && (
+            <p
+              className={`text-[11px] leading-relaxed rounded-lg px-3 py-2 border ${
+                updateStatus.state === 'error'
+                  ? 'bg-red-50 dark:bg-red-950/50 text-red-800 dark:text-red-200 border-red-200 dark:border-red-900'
+                  : updateStatus.state === 'applied' || updateStatus.state === 'up_to_date'
+                    ? 'bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-200 border-teal-200 dark:border-teal-900'
+                    : 'bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200 border-blue-200 dark:border-blue-900'
+              }`}
+            >
+              {updateStatus.message}
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="p-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl space-y-2.5">
         <div className="flex items-center justify-between">

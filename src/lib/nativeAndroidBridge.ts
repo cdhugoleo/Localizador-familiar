@@ -23,6 +23,18 @@ export interface NativeDistressPayload {
   lng?: number;
 }
 
+export interface NativeUpdateStatus {
+  state: 'checking' | 'downloading' | 'applied' | 'up_to_date' | 'apk_ready' | 'error';
+  message: string;
+  version?: string;
+}
+
+export interface NativeAppVersionInfo {
+  nativeVersion: number;
+  otaVersion: string;
+  otaActive: boolean;
+}
+
 export interface SegurancaFamiliarAndroidInterface {
   startBackgroundLocation?: (configJson: string) => void;
   stopBackgroundLocation?: () => void;
@@ -30,6 +42,11 @@ export interface SegurancaFamiliarAndroidInterface {
   startDistressAlarm?: (payloadJson: string) => void;
   stopDistressAlarm?: () => void;
   startGoogleLogin?: () => void;
+  hasNotificationPermission?: () => boolean;
+  requestNativeNotificationPermission?: () => void;
+  showTestNativeNotification?: () => void;
+  getAppVersionInfo?: () => string;
+  checkAndInstallUpdate?: (githubRepo: string, currentBundleVersion: string) => void;
   isNativeApk?: () => boolean;
 }
 
@@ -38,6 +55,7 @@ declare global {
     SegurancaFamiliarAndroid?: SegurancaFamiliarAndroidInterface;
     __sfOnNativeLocation?: (payloadJson: string) => void;
     __sfOnNativeGoogleAuth?: (payloadJson: string) => void;
+    __sfOnNativeUpdateStatus?: (payloadJson: string) => void;
   }
 }
 
@@ -225,4 +243,81 @@ export function subscribeNativeLocationUpdates(
   return () => {
     delete window.__sfOnNativeLocation;
   };
+}
+
+export function hasNativeNotificationPermission(): boolean {
+  const bridge = getBridge();
+  if (!bridge) return false;
+  try {
+    return bridge.hasNotificationPermission
+      ? Boolean(bridge.hasNotificationPermission())
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+export function requestNativeNotificationPermission(): void {
+  const bridge = getBridge();
+  if (!bridge) return;
+  try {
+    bridge.requestNativeNotificationPermission?.();
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
+export function showNativeTestNotification(): boolean {
+  const bridge = getBridge();
+  if (!bridge?.showTestNativeNotification) return false;
+  try {
+    bridge.showTestNativeNotification();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getNativeAppVersionInfo(): NativeAppVersionInfo | null {
+  const bridge = getBridge();
+  if (!bridge?.getAppVersionInfo) return null;
+  try {
+    const raw = bridge.getAppVersionInfo();
+    return JSON.parse(raw) as NativeAppVersionInfo;
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeNativeUpdateStatus(
+  onStatus: (status: NativeUpdateStatus) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  window.__sfOnNativeUpdateStatus = (payloadJson: string) => {
+    try {
+      const parsed = JSON.parse(payloadJson) as NativeUpdateStatus;
+      if (parsed && parsed.state && parsed.message) {
+        onStatus(parsed);
+      }
+    } catch {
+      // Ignore malformed update status
+    }
+  };
+  return () => {
+    delete window.__sfOnNativeUpdateStatus;
+  };
+}
+
+export function triggerNativeAppUpdate(
+  githubRepo: string,
+  currentBundleVersion: string
+): boolean {
+  const bridge = getBridge();
+  if (!bridge?.checkAndInstallUpdate) return false;
+  try {
+    bridge.checkAndInstallUpdate(githubRepo, currentBundleVersion);
+    return true;
+  } catch {
+    return false;
+  }
 }

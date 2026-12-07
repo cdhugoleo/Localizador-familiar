@@ -1,5 +1,11 @@
 import type { FamilyCheckIn } from '../types/family';
 import { formatCoords } from './geo';
+import {
+  hasNativeNotificationPermission,
+  isRunningInsideNativeAndroidApk,
+  requestNativeNotificationPermission,
+  showNativeTestNotification,
+} from './nativeAndroidBridge';
 
 export const SOS_NOTIFICATION_TAG = 'seguranca-familiar-socorro';
 
@@ -15,6 +21,9 @@ interface ExtendedNotificationOptions extends NotificationOptions {
 }
 
 export function getNotificationPermission(): NotifPermissionState {
+  if (isRunningInsideNativeAndroidApk()) {
+    return hasNativeNotificationPermission() ? 'granted' : 'denied';
+  }
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
   }
@@ -22,6 +31,10 @@ export function getNotificationPermission(): NotifPermissionState {
 }
 
 export async function requestNotificationPermission(): Promise<NotifPermissionState> {
+  if (isRunningInsideNativeAndroidApk()) {
+    requestNativeNotificationPermission();
+    return hasNativeNotificationPermission() ? 'granted' : 'denied';
+  }
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
   }
@@ -188,6 +201,9 @@ export async function clearDistressNotification(): Promise<void> {
 }
 
 export async function showTestNotification(): Promise<boolean> {
+  if (isRunningInsideNativeAndroidApk()) {
+    return showNativeTestNotification();
+  }
   if (getNotificationPermission() !== 'granted') return false;
   await dispatchSystemNotification('Segurança Familiar · Teste de Notificação', {
     body: 'Notificações ativas! Avisos de Pedido de Socorro e Check-in aparecerão assim no celular.',

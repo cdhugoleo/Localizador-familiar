@@ -255,6 +255,7 @@ export default function App() {
 
   useEffect(() => {
     if (
+      isRunningInsideNativeAndroidApk() ||
       !authReady ||
       !user ||
       !circle?.circleId ||
@@ -1969,12 +1970,20 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => {
+                    if (isRunningInsideNativeAndroidApk()) {
+                      void handleRequestNotifications();
+                      return;
+                    }
                     setNotifGuideFeedback(null);
                     setNotifGuideOpen(true);
                   }}
                   className="px-2.5 py-1 text-[11px] font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-md whitespace-nowrap"
                 >
-                  {notifPermission === 'denied' ? 'Como liberar' : 'Como ativar'}
+                  {isRunningInsideNativeAndroidApk()
+                    ? 'Liberar no Android'
+                    : notifPermission === 'denied'
+                      ? 'Como liberar'
+                      : 'Como ativar'}
                 </button>
                 <button
                   type="button"

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Download, RefreshCw, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { isRunningInsideNativeAndroidApk } from '../lib/nativeAndroidBridge';
 import { checkForPWAUpdateNow } from '../lib/pwaUpdater';
 
 interface PWAInstallButtonProps {
@@ -17,6 +18,10 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   );
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+
+  if (isRunningInsideNativeAndroidApk()) {
+    return null;
+  }
 
   const renderGuideModal = () => {
     if (!guidePlatform) return null;

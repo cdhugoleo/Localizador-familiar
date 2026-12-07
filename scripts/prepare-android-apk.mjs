@@ -128,6 +128,7 @@ const requiredPermissions = [
   'android.permission.USE_FULL_SCREEN_INTENT',
   'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+  'android.permission.REQUEST_INSTALL_PACKAGES',
 ];
 
 const missingPerms = requiredPermissions

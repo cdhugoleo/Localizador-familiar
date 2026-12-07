@@ -1,35 +1,59 @@
 package com.segurancafamiliar.app
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.getcapacitor.BridgeActivity
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.zip.ZipInputStream
 
 class MainActivity : BridgeActivity() {
 
     companion object {
         private const val AUTH_ORIGIN =
             "https://ais-pre-y6ha5w547iyflhosnn755w-940281188416.us-east1.run.app"
+        private const val OTA_PREFS = "sf_ota_prefs"
+        private const val KEY_OTA_DIR = "active_bundle_dir"
+        private const val KEY_OTA_VERSION = "active_bundle_version"
+        private const val NATIVE_VERSION = 2
+        private const val BRAND_BLUE_HEX = "#1D4ED8"
+        private const val TEST_CHANNEL_ID = "sf_test_notifications"
     }
 
     private val httpExecutor = Executors.newCachedThreadPool()
@@ -58,6 +82,18 @@ class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        applyProtectiveSystemBars()
+
+        // If a newer OTA web bundle was already downloaded, serve it instead of older bundled assets
+        val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
+        val savedOtaDir = otaPrefs.getString(KEY_OTA_DIR, null)
+        if (!savedOtaDir.isNullOrBlank()) {
+            val dir = File(savedOtaDir)
+            if (File(dir, "index.html").exists()) {
+                runCatching { bridge?.setServerBasePath(dir.absolutePath) }
+            }
+        }
+
         val webView: WebView? = bridge?.webView
         webView?.settings?.let { settings ->
             settings.javaScriptEnabled = true
@@ -80,6 +116,36 @@ class MainActivity : BridgeActivity() {
 
         ensureRequiredPermissions()
         handleAuthReturnIntent(intent)
+    }
+
+    private fun applyProtectiveSystemBars() {
+        val brandBlue = Color.parseColor(BRAND_BLUE_HEX)
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        window.decorView.setBackgroundColor(brandBlue)
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = brandBlue
+            window.navigationBarColor = brandBlue
+        }
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
+
+        val contentView = findViewById<View>(android.R.id.content)
+        contentView?.setBackgroundColor(brandBlue)
+        if (contentView != null) {
+            ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, windowInsets ->
+                val insets = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or
+                        WindowInsetsCompat.Type.displayCutout() or
+                        WindowInsetsCompat.Type.ime()
+                )
+                view.setBackgroundColor(brandBlue)
+                view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
+                WindowInsetsCompat.CONSUMED
+            }
+            ViewCompat.requestApplyInsets(contentView)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -293,6 +359,228 @@ class MainActivity : BridgeActivity() {
         }
     }
 
+    private fun emitUpdateStatus(state: String, message: String, newVersion: String = "") {
+        val payload = JSONObject().apply {
+            put("state", state)
+            put("message", message)
+            if (newVersion.isNotBlank()) put("version", newVersion)
+        }.toString()
+        val quoted = JSONObject.quote(payload)
+        runOnUiThread {
+            bridge?.webView?.evaluateJavascript(
+                "window.__sfOnNativeUpdateStatus && window.__sfOnNativeUpdateStatus($quoted);",
+                null
+            )
+        }
+    }
+
+    private fun openFollowingRedirects(startUrl: String, acceptHeader: String? = null): HttpURLConnection {
+        var currentUrl = startUrl
+        for (hop in 0 until 6) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                setRequestProperty("User-Agent", "SegurancaFamiliar-Android")
+                if (!acceptHeader.isNullOrBlank()) {
+                    setRequestProperty("Accept", acceptHeader)
+                }
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) throw IllegalStateException("Redirecionamento inválido.")
+                currentUrl = URL(URL(currentUrl), loc).toString()
+                continue
+            }
+            return conn
+        }
+        throw IllegalStateException("Muitos redirecionamentos ao baixar atualização.")
+    }
+
+    private fun performOtaOrApkUpdate(githubRepo: String, currentBundleVersion: String) {
+        val repoRegex = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+        if (!repoRegex.matches(githubRepo.trim())) {
+            emitUpdateStatus("error", "Repositório GitHub não configurado para atualização automática.")
+            return
+        }
+
+        val cleanRepo = githubRepo.trim()
+        emitUpdateStatus("checking", "Verificando atualizações no GitHub...")
+
+        runCatching {
+            val apiUrl = "https://api.github.com/repos/$cleanRepo/releases/tags/latest-apk"
+            val conn = openFollowingRedirects(apiUrl, "application/vnd.github+json")
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                val msg = if (code == 404 || code == 401 || code == 403) {
+                    "Nenhuma atualização pública publicada ainda no GitHub ($cleanRepo). Verifique se o repositório está público e o workflow já concluiu."
+                } else {
+                    "Não foi possível consultar atualizações (código $code)."
+                }
+                emitUpdateStatus("error", msg)
+                return
+            }
+
+            val releaseRaw = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val releaseObj = JSONObject(releaseRaw)
+            val assets = releaseObj.optJSONArray("assets")
+
+            var versionJsonUrl = ""
+            var webBundleZipUrl = ""
+            var apkUrl = ""
+
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(i) ?: continue
+                    when (asset.optString("name")) {
+                        "version.json" -> versionJsonUrl = asset.optString("browser_download_url")
+                        "web-bundle.zip" -> webBundleZipUrl = asset.optString("browser_download_url")
+                        "SegurancaFamiliar.apk" -> apkUrl = asset.optString("browser_download_url")
+                    }
+                }
+            }
+
+            if (versionJsonUrl.isBlank()) {
+                emitUpdateStatus("error", "Pacote version.json ainda não encontrado nesta release.")
+                return
+            }
+
+            val verConn = openFollowingRedirects(versionJsonUrl)
+            if (verConn.responseCode !in 200..299) {
+                verConn.disconnect()
+                emitUpdateStatus("error", "Falha ao ler versão disponível.")
+                return
+            }
+            val verText = verConn.inputStream.bufferedReader().use { it.readText() }
+            verConn.disconnect()
+            val verObj = JSONObject(verText)
+            val remoteBundleVer = verObj.optString("bundleVersion")
+            val remoteNativeVer = verObj.optInt("nativeVersion", NATIVE_VERSION)
+
+            val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
+            val activeLocalVer = otaPrefs.getString(KEY_OTA_VERSION, null) ?: currentBundleVersion
+
+            if (remoteNativeVer > NATIVE_VERSION && apkUrl.isNotBlank()) {
+                emitUpdateStatus("downloading", "Baixando nova versão completa do APK (build $remoteBundleVer)...")
+                val apkFile = File(cacheDir, "SegurancaFamiliar-update.apk")
+                val apkConn = openFollowingRedirects(apkUrl)
+                if (apkConn.responseCode !in 200..299) {
+                    apkConn.disconnect()
+                    emitUpdateStatus("error", "Falha ao baixar o arquivo APK atualizado.")
+                    return
+                }
+                apkConn.inputStream.use { input ->
+                    FileOutputStream(apkFile).use { output -> input.copyTo(output) }
+                }
+                apkConn.disconnect()
+
+                val apkUri = FileProvider.getUriForFile(
+                    this@MainActivity,
+                    "${packageName}.fileprovider",
+                    apkFile
+                )
+                emitUpdateStatus("apk_ready", "APK baixado! Confirme a instalação na tela do Android.", remoteBundleVer)
+                runOnUiThread {
+                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(apkUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(installIntent)
+                }
+                return
+            }
+
+            if (remoteBundleVer.isNotBlank() && remoteBundleVer == activeLocalVer) {
+                emitUpdateStatus("up_to_date", "Seu aplicativo já está na versão mais recente (build $activeLocalVer).", activeLocalVer)
+                return
+            }
+
+            if (webBundleZipUrl.isBlank()) {
+                emitUpdateStatus("error", "Pacote web-bundle.zip não encontrado na release.")
+                return
+            }
+
+            emitUpdateStatus("downloading", "Baixando atualização rápida (build $remoteBundleVer)...")
+            val zipFile = File(cacheDir, "web-bundle-update.zip")
+            val zipConn = openFollowingRedirects(webBundleZipUrl)
+            if (zipConn.responseCode !in 200..299) {
+                zipConn.disconnect()
+                emitUpdateStatus("error", "Falha ao baixar pacote de atualização.")
+                return
+            }
+            zipConn.inputStream.use { input ->
+                FileOutputStream(zipFile).use { output -> input.copyTo(output) }
+            }
+            zipConn.disconnect()
+
+            val stagingDir = File(filesDir, "ota_staging")
+            if (stagingDir.exists()) stagingDir.deleteRecursively()
+            stagingDir.mkdirs()
+            val stagingCanonical = stagingDir.canonicalPath + File.separator
+
+            ZipInputStream(BufferedInputStream(zipFile.inputStream())).use { zis ->
+                val buffer = ByteArray(8192)
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val outFile = File(stagingDir, entry.name)
+                    if (!outFile.canonicalPath.startsWith(stagingCanonical)) {
+                        throw SecurityException("Entrada ZIP inválida.")
+                    }
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        BufferedOutputStream(FileOutputStream(outFile)).use { bos ->
+                            var len = zis.read(buffer)
+                            while (len > 0) {
+                                bos.write(buffer, 0, len)
+                                len = zis.read(buffer)
+                            }
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+            runCatching { zipFile.delete() }
+
+            if (!File(stagingDir, "index.html").exists()) {
+                stagingDir.deleteRecursively()
+                emitUpdateStatus("error", "Pacote baixado está incompleto. Nenhuma alteração aplicada.")
+                return
+            }
+
+            val targetDir = File(filesDir, "ota_bundle_${System.currentTimeMillis()}")
+            if (!stagingDir.renameTo(targetDir)) {
+                emitUpdateStatus("error", "Não foi possível preparar pasta da atualização.")
+                return
+            }
+
+            val previousPath = otaPrefs.getString(KEY_OTA_DIR, null)
+            otaPrefs.edit()
+                .putString(KEY_OTA_DIR, targetDir.absolutePath)
+                .putString(KEY_OTA_VERSION, remoteBundleVer)
+                .apply()
+
+            if (!previousPath.isNullOrBlank() && previousPath != targetDir.absolutePath) {
+                runCatching { File(previousPath).deleteRecursively() }
+            }
+
+            emitUpdateStatus("applied", "Atualização concluída (build $remoteBundleVer)! Recarregando...", remoteBundleVer)
+            runOnUiThread {
+                android.os.Handler(mainLooper).postDelayed({
+                    runCatching { bridge?.setServerBasePath(targetDir.absolutePath) }
+                }, 450L)
+            }
+        }.onFailure { err ->
+            emitUpdateStatus("error", err.message ?: "Erro ao verificar atualizações.")
+        }
+    }
+
     private fun ensureRequiredPermissions() {
         val needed = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
@@ -324,6 +612,93 @@ class MainActivity : BridgeActivity() {
     inner class NativeBridge {
         @JavascriptInterface
         fun isNativeApk(): Boolean = true
+
+        @JavascriptInterface
+        fun hasNotificationPermission(): Boolean {
+            val enabledInOs = NotificationManagerCompat.from(this@MainActivity).areNotificationsEnabled()
+            if (!enabledInOs) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                return ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun requestNativeNotificationPermission() {
+            runOnUiThread {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    requestRuntimePerms.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                    return@runOnUiThread
+                }
+                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    }
+                } else {
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                }
+                runCatching { startActivity(intent) }
+            }
+        }
+
+        @JavascriptInterface
+        fun showTestNativeNotification() {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    TEST_CHANNEL_ID,
+                    "Notificações Gerais",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Testes e alertas gerais do Segurança Familiar."
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val openIntent = PendingIntent.getActivity(
+                this@MainActivity,
+                9001,
+                Intent(this@MainActivity, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(this@MainActivity, TEST_CHANNEL_ID)
+                .setContentTitle("Segurança Familiar · Notificações ativas")
+                .setContentText("Alertas de Pedido de Socorro e Check-in estão funcionando neste celular.")
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(openIntent)
+                .build()
+            nm.notify(9001, notif)
+        }
+
+        @JavascriptInterface
+        fun getAppVersionInfo(): String {
+            val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
+            val otaVer = otaPrefs.getString(KEY_OTA_VERSION, "") ?: ""
+            val otaDir = otaPrefs.getString(KEY_OTA_DIR, "") ?: ""
+            return JSONObject().apply {
+                put("nativeVersion", NATIVE_VERSION)
+                put("otaVersion", otaVer)
+                put("otaActive", otaDir.isNotBlank() && File(otaDir, "index.html").exists())
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun checkAndInstallUpdate(githubRepo: String, currentBundleVersion: String) {
+            httpExecutor.execute {
+                performOtaOrApkUpdate(githubRepo, currentBundleVersion)
+            }
+        }
 
         @JavascriptInterface
         fun startGoogleLogin() {
