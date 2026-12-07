@@ -71,6 +71,17 @@ export function generateSafeId(prefix: string): string {
   return `${cleanPrefix}_${timePart}_${randomPart}`.slice(0, 120);
 }
 
+const MAX_REVERSE_TIME_MS = 9999999999999;
+
+export function generateReverseTimeId(prefix: string): string {
+  const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '');
+  const inverted = Math.max(0, MAX_REVERSE_TIME_MS - Date.now())
+    .toString()
+    .padStart(13, '0');
+  const randomPart = Math.random().toString(36).slice(2, 10);
+  return `${cleanPrefix}_${inverted}_${randomPart}`.slice(0, 120);
+}
+
 export const DEFAULT_BRAZIL_CENTER: LatLngLiteral = {
   lat: -23.55052,
   lng: -46.633308,

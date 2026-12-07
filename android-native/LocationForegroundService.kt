@@ -37,7 +37,10 @@ class LocationForegroundService : Service() {
         const val PREFS_NAME = "sf_native_tracking"
         const val KEY_CONFIG_JSON = "config_json"
         const val KEY_ENABLED = "tracking_enabled"
+        const val KEY_NOTIFIED_EVENTS = "notified_event_ids"
+        const val KEY_LAST_BRIDGE_ALARM_MS = "last_bridge_alarm_ms"
         const val CHANNEL_ID = "sf_location_tracking_channel"
+        const val CHECKIN_CHANNEL_ID = "sf_family_checkins_channel"
         const val NOTIF_ID = 4101
         const val ACTION_STOP = "com.segurancafamiliar.app.STOP_TRACKING"
         const val ACTION_REFRESH_TOKEN = "com.segurancafamiliar.app.REFRESH_TOKEN"
@@ -45,6 +48,43 @@ class LocationForegroundService : Service() {
 
         private val triggeredAlertIds = HashSet<String>()
         private val respondedRequestIds = HashSet<String>()
+        private val notifiedLock = Any()
+
+        fun ensureCheckInChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                val channel = NotificationChannel(
+                    CHECKIN_CHANNEL_ID,
+                    "Check-ins e Zonas Seguras",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Avisos de chegada, check-in e solicitações de posição da família."
+                    enableVibration(true)
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+
+        fun markAndCheckEventNotified(context: Context, eventId: String): Boolean {
+            if (eventId.isBlank()) return false
+            synchronized(notifiedLock) {
+                val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val raw = prefs.getString(KEY_NOTIFIED_EVENTS, "[]") ?: "[]"
+                val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+                val list = ArrayList<String>(arr.length() + 1)
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i)
+                    if (v.isNotBlank()) list.add(v)
+                }
+                if (list.contains(eventId)) return true
+                list.add(eventId)
+                while (list.size > 120) {
+                    list.removeAt(0)
+                }
+                prefs.edit().putString(KEY_NOTIFIED_EVENTS, JSONArray(list).toString()).apply()
+                return false
+            }
+        }
     }
 
     private lateinit var fusedClient: FusedLocationProviderClient
@@ -56,6 +96,7 @@ class LocationForegroundService : Service() {
         super.onCreate()
         fusedClient = LocationServices.getFusedLocationProviderClient(this)
         ensureChannel()
+        ensureCheckInChannel(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -297,7 +338,7 @@ class LocationForegroundService : Service() {
                     put("op", "ARRAY_CONTAINS")
                     put("value", JSONObject().put("stringValue", uid))
                 }))
-                put("limit", 50)
+                put("limit", 500)
             })
         }.toString()
 
@@ -377,25 +418,74 @@ class LocationForegroundService : Service() {
                             startService(alarmIntent)
                         }
                     }
+                } else if ((type == "checkin" || type == "zone_entry") && (nowMs - createdMs) < 5 * 60 * 1000L) {
+                    if (!markAndCheckEventNotified(this, checkInId)) {
+                        val memberName = fields.optJSONObject("memberName")?.optString("stringValue") ?: "Familiar"
+                        val deviceName = fields.optJSONObject("deviceName")?.optString("stringValue") ?: "Celular"
+                        val message = fields.optJSONObject("message")?.optString("stringValue") ?: "Check-in registrado"
+                        val title = if (type == "zone_entry") {
+                            "Zona Segura · $memberName"
+                        } else {
+                            "Check-in · $memberName"
+                        }
+                        postFamilyNotification(checkInId, title, "$message ($deviceName)")
+                    }
                 } else if (type == "location_request" && (nowMs - createdMs) < 5 * 60 * 1000L) {
                     val targetDeviceId = fields.optJSONObject("targetDeviceId")?.optString("stringValue") ?: ""
-                    if ((targetDeviceId.isBlank() || targetDeviceId == deviceId) && !respondedRequestIds.contains(checkInId)) {
-                        respondedRequestIds.add(checkInId)
-                        fusedClient.lastLocation.addOnSuccessListener { loc ->
-                            if (loc != null) {
-                                ioExecutor.execute {
-                                    uploadTelemetryToFirestore(cfg, loc.latitude, loc.longitude, loc.accuracy.toDouble(), 0)
+                    if (targetDeviceId.isBlank() || targetDeviceId == deviceId) {
+                        if (!respondedRequestIds.contains(checkInId)) {
+                            respondedRequestIds.add(checkInId)
+                            fusedClient.lastLocation.addOnSuccessListener { loc ->
+                                if (loc != null) {
+                                    ioExecutor.execute {
+                                        uploadTelemetryToFirestore(cfg, loc.latitude, loc.longitude, loc.accuracy.toDouble(), 0)
+                                    }
                                 }
                             }
+                        }
+                        if (!markAndCheckEventNotified(this, checkInId)) {
+                            val memberName = fields.optJSONObject("memberName")?.optString("stringValue") ?: "Familiar"
+                            postFamilyNotification(
+                                checkInId,
+                                "Solicitação de Posição — $memberName",
+                                "$memberName pediu sua localização atual."
+                            )
                         }
                     }
                 }
             }
 
             if (!hasActiveIncomingDistress) {
-                stopService(Intent(this, SocorroAlarmService::class.java))
+                val lastBridgeMs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getLong(KEY_LAST_BRIDGE_ALARM_MS, 0L)
+                if ((nowMs - lastBridgeMs) > 25_000L) {
+                    stopService(Intent(this, SocorroAlarmService::class.java))
+                }
             }
         }
+    }
+
+    private fun postFamilyNotification(eventId: String, title: String, body: String) {
+        ensureCheckInChannel(this)
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val openIntent = PendingIntent.getActivity(
+            this,
+            eventId.hashCode(),
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CHECKIN_CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(openIntent)
+            .build()
+        nm.notify(5200 + (eventId.hashCode() and 0x0FFF), notif)
     }
 
     private fun ensureChannel() {

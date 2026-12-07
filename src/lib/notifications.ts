@@ -4,6 +4,7 @@ import {
   hasNativeNotificationPermission,
   isRunningInsideNativeAndroidApk,
   requestNativeNotificationPermission,
+  showNativeFamilyNotification,
   showNativeTestNotification,
 } from './nativeAndroidBridge';
 
@@ -50,6 +51,17 @@ async function dispatchSystemNotification(
   options: ExtendedNotificationOptions,
   onFallbackClick?: () => void
 ): Promise<void> {
+  if (isRunningInsideNativeAndroidApk()) {
+    const data = (options.data ?? {}) as { checkInId?: string; kind?: string };
+    const notifId = data.checkInId || options.tag || `sf-${Date.now()}`;
+    showNativeFamilyNotification({
+      id: String(notifId),
+      kind: String(data.kind || 'checkin'),
+      title,
+      body: options.body || '',
+    });
+    return;
+  }
   if (getNotificationPermission() !== 'granted') return;
 
   try {

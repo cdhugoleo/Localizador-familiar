@@ -45,6 +45,7 @@ export interface SegurancaFamiliarAndroidInterface {
   hasNotificationPermission?: () => boolean;
   requestNativeNotificationPermission?: () => void;
   showTestNativeNotification?: () => void;
+  showFamilyNotification?: (payloadJson: string) => void;
   getAppVersionInfo?: () => string;
   checkAndInstallUpdate?: (githubRepo: string, currentBundleVersion: string) => void;
   isNativeApk?: () => boolean;
@@ -272,6 +273,22 @@ export function showNativeTestNotification(): boolean {
   if (!bridge?.showTestNativeNotification) return false;
   try {
     bridge.showTestNativeNotification();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function showNativeFamilyNotification(payload: {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+}): boolean {
+  const bridge = getBridge();
+  if (!bridge?.showFamilyNotification) return false;
+  try {
+    bridge.showFamilyNotification(JSON.stringify(payload));
     return true;
   } catch {
     return false;

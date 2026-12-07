@@ -14,6 +14,7 @@ import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   DEFAULT_BRAZIL_CENTER,
   generateInviteCode,
+  generateReverseTimeId,
   generateSafeId,
 } from '../lib/geo';
 import {
@@ -553,7 +554,7 @@ export async function createFamilyCheckIn(params: {
   message: string;
   targetDeviceId?: string;
 }): Promise<string> {
-  const checkInId = generateSafeId('chk');
+  const checkInId = generateReverseTimeId('chk');
   const path = `circles/${params.circle.circleId}/checkIns/${checkInId}`;
   const cleanMemberName = sanitizeText(
     params.device.displayName,

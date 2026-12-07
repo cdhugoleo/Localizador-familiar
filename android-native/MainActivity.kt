@@ -51,7 +51,7 @@ class MainActivity : BridgeActivity() {
         private const val OTA_PREFS = "sf_ota_prefs"
         private const val KEY_OTA_DIR = "active_bundle_dir"
         private const val KEY_OTA_VERSION = "active_bundle_version"
-        private const val NATIVE_VERSION = 2
+        private const val NATIVE_VERSION = 3
         private const val BRAND_BLUE_HEX = "#1D4ED8"
         private const val TEST_CHANNEL_ID = "sf_test_notifications"
     }
@@ -682,6 +682,41 @@ class MainActivity : BridgeActivity() {
         }
 
         @JavascriptInterface
+        fun showFamilyNotification(payloadJson: String) {
+            val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
+            val id = obj.optString("id").ifBlank { "sf_${System.currentTimeMillis()}" }
+            val kind = obj.optString("kind")
+            if (kind == "attention") {
+                return
+            }
+            if (LocationForegroundService.markAndCheckEventNotified(this@MainActivity, id)) {
+                return
+            }
+            val title = obj.optString("title").ifBlank { "Segurança Familiar" }
+            val body = obj.optString("body")
+            LocationForegroundService.ensureCheckInChannel(this@MainActivity)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val openIntent = PendingIntent.getActivity(
+                this@MainActivity,
+                id.hashCode(),
+                Intent(this@MainActivity, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(this@MainActivity, LocationForegroundService.CHECKIN_CHANNEL_ID)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(openIntent)
+                .build()
+            nm.notify(5200 + (id.hashCode() and 0x0FFF), notif)
+        }
+
+        @JavascriptInterface
         fun getAppVersionInfo(): String {
             val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
             val otaVer = otaPrefs.getString(KEY_OTA_VERSION, "") ?: ""
@@ -731,15 +766,30 @@ class MainActivity : BridgeActivity() {
 
         @JavascriptInterface
         fun refreshAuthToken(idToken: String) {
+            if (idToken.isBlank()) return
+            val prefs = getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
+            val raw = prefs.getString(LocationForegroundService.KEY_CONFIG_JSON, null)
+            if (!raw.isNullOrBlank()) {
+                runCatching {
+                    val obj = JSONObject(raw)
+                    obj.put("idToken", idToken)
+                    prefs.edit().putString(LocationForegroundService.KEY_CONFIG_JSON, obj.toString()).apply()
+                }
+            }
+            if (!prefs.getBoolean(LocationForegroundService.KEY_ENABLED, false)) return
             val svcIntent = Intent(this@MainActivity, LocationForegroundService::class.java).apply {
                 action = LocationForegroundService.ACTION_REFRESH_TOKEN
                 putExtra(LocationForegroundService.EXTRA_TOKEN, idToken)
             }
-            startService(svcIntent)
+            runCatching { startService(svcIntent) }
         }
 
         @JavascriptInterface
         fun startDistressAlarm(payloadJson: String) {
+            getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(LocationForegroundService.KEY_LAST_BRIDGE_ALARM_MS, System.currentTimeMillis())
+                .apply()
             val obj = runCatching { JSONObject(payloadJson) }.getOrNull()
             val svcIntent = Intent(this@MainActivity, SocorroAlarmService::class.java).apply {
                 putExtra("checkInId", obj?.optString("checkInId") ?: "")
@@ -756,10 +806,13 @@ class MainActivity : BridgeActivity() {
 
         @JavascriptInterface
         fun stopDistressAlarm() {
-            val svcIntent = Intent(this@MainActivity, SocorroAlarmService::class.java).apply {
-                action = SocorroAlarmService.ACTION_STOP_ALARM
+            getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(LocationForegroundService.KEY_LAST_BRIDGE_ALARM_MS, 0L)
+                .apply()
+            runCatching {
+                stopService(Intent(this@MainActivity, SocorroAlarmService::class.java))
             }
-            startService(svcIntent)
         }
     }
 }

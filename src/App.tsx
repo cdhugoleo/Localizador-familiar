@@ -469,7 +469,7 @@ export default function App() {
     const q = query(
       collection(db, 'circles', circle.circleId, 'checkIns'),
       where('circleMemberUids', 'array-contains', user.uid),
-      limit(50)
+      limit(500)
     );
     return onSnapshot(
       q,
@@ -737,24 +737,31 @@ export default function App() {
     [activeAlerts, user]
   );
 
+  const topIncomingAlert = incomingAlertsFromOthers[0] ?? null;
+  const topIncomingAlertId = topIncomingAlert?.checkInId ?? '';
+  const topIncomingMemberName = topIncomingAlert?.memberName ?? '';
+  const topIncomingDeviceName = topIncomingAlert?.deviceName ?? '';
+  const topIncomingMessage = topIncomingAlert?.message ?? '';
+  const topIncomingLat = topIncomingAlert?.lat ?? 0;
+  const topIncomingLng = topIncomingAlert?.lng ?? 0;
+
   // Continuous alert sound & urgent tab title fallback for receiving members
   useEffect(() => {
     const defaultTitle = 'Segurança Familiar — Localização Segura em Família';
-    if (incomingAlertsFromOthers.length > 0) {
-      const top = incomingAlertsFromOthers[0];
+    if (topIncomingAlertId) {
       startContinuousDistressSound();
       startNativeDistressAlarm({
-        checkInId: top.checkInId,
-        memberName: top.memberName,
-        deviceName: top.deviceName,
-        message: top.message,
-        lat: top.lat,
-        lng: top.lng,
+        checkInId: topIncomingAlertId,
+        memberName: topIncomingMemberName,
+        deviceName: topIncomingDeviceName,
+        message: topIncomingMessage,
+        lat: topIncomingLat,
+        lng: topIncomingLng,
       });
       let urgentPhase = true;
       const updateTitle = () => {
         document.title = urgentPhase
-          ? `SOCORRO! ${top.memberName} — Segurança Familiar`
+          ? `SOCORRO! ${topIncomingMemberName} — Segurança Familiar`
           : defaultTitle;
         urgentPhase = !urgentPhase;
       };
@@ -773,7 +780,14 @@ export default function App() {
     return () => {
       stopContinuousDistressSound();
     };
-  }, [incomingAlertsFromOthers]);
+  }, [
+    topIncomingAlertId,
+    topIncomingMemberName,
+    topIncomingDeviceName,
+    topIncomingMessage,
+    topIncomingLat,
+    topIncomingLng,
+  ]);
 
   const alertDeviceIds = useMemo(
     () => new Set(activeAlerts.map((a) => a.deviceId)),
