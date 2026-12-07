@@ -173,6 +173,8 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
     };
   }, []);
 
+  const [osmBlocked, setOsmBlocked] = useState(false);
+
   // Update tile layer for light/dark theme or satellite toggle
   useEffect(() => {
     const map = mapRef.current;
@@ -183,22 +185,41 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
       tileLayerRef.current = null;
     }
 
-    let url = 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
-    let attribution = '&copy; OpenStreetMap &copy; CARTO';
+    let url = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+    let attribution = '&copy; OpenStreetMap';
+    let className = theme === 'dark' ? 'sf-osm-dark-tiles' : '';
+
     if (mapStyle === 'satellite') {
-      url = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+      url =
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
       attribution = 'Tiles &copy; Esri';
-    } else if (theme === 'dark') {
-      url = 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png';
+      className = '';
+    } else if (osmBlocked) {
+      url =
+        'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
+      attribution = 'Tiles &copy; Esri';
     }
 
+    let errorCount = 0;
     const layer = L.tileLayer(url, {
       maxZoom: 19,
       attribution,
-    }).addTo(map);
+      className,
+    });
+
+    if (mapStyle === 'street' && !osmBlocked) {
+      layer.on('tileerror', () => {
+        errorCount += 1;
+        if (errorCount >= 3) {
+          setOsmBlocked(true);
+        }
+      });
+    }
+
+    layer.addTo(map);
     layer.bringToBack();
     tileLayerRef.current = layer;
-  }, [mapStyle, theme]);
+  }, [mapStyle, theme, osmBlocked]);
 
   // Update safe zones and draft zone
   useEffect(() => {
