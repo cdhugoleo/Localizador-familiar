@@ -105,35 +105,44 @@ export const MapStandbyView: React.FC<MapStandbyViewProps> = ({
             <div className="space-y-1.5 min-w-0">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                 <span>Mapa em espera</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  Uso hoje: {effectiveMapCount} / {DAILY_MAP_QUOTA_LIMIT}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>Reinicia às {resetTimeLocal}</span>
+                {mapsConfigured ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      Uso hoje: {effectiveMapCount} / {DAILY_MAP_QUOTA_LIMIT}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>Reinicia às {resetTimeLocal}</span>
+                  </>
+                ) : (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>Mapa interativo integrado pronto</span>
+                  </>
+                )}
               </div>
               <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100 text-balance">
                 Posições da família sem abrir o mapa automaticamente
               </h2>
               <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
                 {quotaReachedToday
-                  ? 'O limite diário do mapa no app foi atingido hoje, mas todas as coordenadas, zonas seguras e solicitações de posição continuam ativas abaixo.'
-                  : 'Para economizar aberturas diárias do Google Maps, o mapa interativo só é carregado quando você tocar no botão ao lado.'}
+                  ? 'A cota diária do Google Maps foi atingida hoje. Você pode abrir o mapa interativo alternativo no botão abaixo ou usar "Abrir no Maps" em cada aparelho.'
+                  : mapsConfigured
+                    ? 'Para economizar aberturas diárias do Google Maps, o mapa interativo só é carregado quando você tocar no botão ao lado.'
+                    : 'Toque no botão para abrir o mapa interativo com toda a família aqui no aplicativo, ou use "Abrir no Maps" em cada aparelho.'}
               </p>
             </div>
 
-            {mapsConfigured && !quotaReachedToday && (
-              <button
-                type="button"
-                onClick={onOpenMap}
-                className="min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-xl transition-colors whitespace-nowrap shrink-0"
-              >
-                <MapIcon className="w-4 h-4 shrink-0" />
-                {selectedDevice
-                  ? `Abrir mapa em ${selectedDevice.displayName.split(' ')[0]}`
-                  : 'Abrir mapa ao vivo'}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onOpenMap}
+              className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              <MapIcon className="w-4 h-4 shrink-0" />
+              {selectedDevice
+                ? `Abrir mapa em ${selectedDevice.displayName.split(' ')[0]}`
+                : 'Abrir mapa ao vivo'}
+            </button>
           </div>
         </section>
 
@@ -266,7 +275,7 @@ export const MapStandbyView: React.FC<MapStandbyViewProps> = ({
                         <ExternalLink className="w-3.5 h-3.5" />
                         Abrir no Maps
                       </a>
-                      {!isMine && myDevice && mapsConfigured && !quotaReachedToday && (
+                      {!isMine && myDevice && (
                         <button
                           type="button"
                           onClick={(e) => {

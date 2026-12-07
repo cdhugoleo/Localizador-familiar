@@ -41,6 +41,7 @@ import { AuthOnboarding } from './components/AuthOnboarding';
 import { CheckInFeed } from './components/CheckInFeed';
 import { DeviceListPanel } from './components/DeviceListPanel';
 import { FamilyMap } from './components/FamilyMap';
+import { LeafletFamilyMap } from './components/LeafletFamilyMap';
 import {
   MapErrorBoundary,
   MapFallbackView,
@@ -2069,12 +2070,7 @@ export default function App() {
                   safeZones={safeZones}
                   devices={devices}
                   myDevice={myDevice}
-                  mapsReady={
-                    mapOpened &&
-                    Boolean(MAPS_API_KEY) &&
-                    !quotaExceeded &&
-                    !mapRenderFailed
-                  }
+                  mapsReady={mapOpened}
                   onOpenMap={() => {
                     setMapOpened(true);
                     setMobileDrawerOpen(false);
@@ -2228,17 +2224,40 @@ export default function App() {
                 }
                 requestingLocationDeviceId={requestingLocTargetId}
               />
-            ) : !MAPS_API_KEY ? (
-              <div className="w-full h-full flex items-center justify-center p-6 bg-slate-100 dark:bg-slate-950">
-                <div className="max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 text-center space-y-2">
-                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Chave do Google Maps não configurada
-                  </p>
-                  <p className="text-xs text-slate-600 dark:text-slate-400">
-                    Configure a variável de ambiente VITE_GOOGLE_MAPS_API_KEY para exibir o mapa interativo.
-                  </p>
-                </div>
-              </div>
+            ) : !MAPS_API_KEY || quotaExceeded || mapRenderFailed ? (
+              <LeafletFamilyMap
+                theme={theme}
+                devices={devices}
+                safeZones={safeZones}
+                myDevice={myDevice}
+                selectedDeviceId={selectedDeviceId}
+                alertDeviceIds={alertDeviceIds}
+                onSelectDeviceId={(id) => {
+                  setSelectedDeviceId(id);
+                  if (id && devicesMap[id]) {
+                    setFocusTarget({
+                      lat: devicesMap[id].lat,
+                      lng: devicesMap[id].lng,
+                    });
+                  }
+                }}
+                focusTarget={focusTarget}
+                mapPickingMode={mapPickingMode}
+                onMapPickCoords={(coords) => {
+                  setDraftZoneCoords(coords);
+                  setMapPickingMode(false);
+                  setActiveTab('zones');
+                }}
+                draftZoneCoords={draftZoneCoords}
+                draftZoneRadius={draftZoneRadius}
+                routeTargetDevice={routeTargetDevice}
+                onRequestRouteToDevice={setRouteTargetDevice}
+                onRequestLocationToDevice={(dev) =>
+                  void handleRequestLocationNow(dev)
+                }
+                requestingLocationDeviceId={requestingLocTargetId}
+                onCloseMap={() => setMapOpened(false)}
+              />
             ) : (
               <APIProvider
                 apiKey={MAPS_API_KEY}
