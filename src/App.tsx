@@ -305,6 +305,13 @@ export default function App() {
     }
   }, [quotaExceeded, circle]);
 
+  const handleTrackMapUsage = useCallback(() => {
+    const res = recordLocalMapLoad();
+    if (res.incremented && circleRef.current) {
+      void recordCircleMapLoad(circleRef.current, res.dateKey);
+    }
+  }, []);
+
   useEffect(() => {
     void getRedirectResult(auth).catch(() => {});
     const unsub = onAuthStateChanged(auth, async (nextUser) => {
@@ -2223,6 +2230,7 @@ export default function App() {
                   void handleRequestLocationNow(dev)
                 }
                 requestingLocationDeviceId={requestingLocTargetId}
+                onExternalMapOpen={handleTrackMapUsage}
               />
             ) : !MAPS_API_KEY || quotaExceeded || mapRenderFailed ? (
               <LeafletFamilyMap
@@ -2256,6 +2264,8 @@ export default function App() {
                   void handleRequestLocationNow(dev)
                 }
                 requestingLocationDeviceId={requestingLocTargetId}
+                onMapLoaded={handleTrackMapUsage}
+                onExternalMapOpen={handleTrackMapUsage}
                 onCloseMap={() => setMapOpened(false)}
               />
             ) : (
@@ -2293,6 +2303,7 @@ export default function App() {
                         void handleRequestLocationNow(dev)
                       }
                       requestingLocationDeviceId={requestingLocTargetId}
+                      onExternalMapOpen={handleTrackMapUsage}
                       onRetryMap={
                         !quotaExceeded
                           ? () => {
@@ -2346,12 +2357,7 @@ export default function App() {
                         }
                         setMapRenderFailed(true);
                       }}
-                      onMapLoaded={() => {
-                        const res = recordLocalMapLoad();
-                        if (res.incremented && circleRef.current) {
-                          void recordCircleMapLoad(circleRef.current, res.dateKey);
-                        }
-                      }}
+                      onMapLoaded={handleTrackMapUsage}
                       onCloseMap={() => setMapOpened(false)}
                     />
                   ) : (
@@ -2366,6 +2372,7 @@ export default function App() {
                         void handleRequestLocationNow(dev)
                       }
                       requestingLocationDeviceId={requestingLocTargetId}
+                      onExternalMapOpen={handleTrackMapUsage}
                       onRetryMap={
                         !quotaExceeded
                           ? () => {

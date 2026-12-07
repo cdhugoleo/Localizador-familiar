@@ -42,6 +42,8 @@ interface LeafletFamilyMapProps {
   onRequestRouteToDevice: (device: FamilyDevice | null) => void;
   onRequestLocationToDevice?: (device: FamilyDevice) => void;
   requestingLocationDeviceId?: string | null;
+  onMapLoaded?: () => void;
+  onExternalMapOpen?: () => void;
   onCloseMap?: () => void;
 }
 
@@ -81,6 +83,8 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
   onRequestRouteToDevice,
   onRequestLocationToDevice,
   requestingLocationDeviceId,
+  onMapLoaded,
+  onExternalMapOpen,
   onCloseMap,
 }) => {
   useRelativeTimeTick(15_000);
@@ -99,6 +103,8 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
   onPickRef.current = onMapPickCoords;
   const mapPickingRef = useRef(mapPickingMode);
   mapPickingRef.current = mapPickingMode;
+  const onMapLoadedRef = useRef(onMapLoaded);
+  onMapLoadedRef.current = onMapLoaded;
 
   const [mapStyle, setMapStyle] = useState<'street' | 'satellite'>('street');
   const [fitTrigger, setFitTrigger] = useState(0);
@@ -160,6 +166,8 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
       map.invalidateSize();
     });
     resizeObserver.observe(el);
+
+    onMapLoadedRef.current?.();
 
     return () => {
       resizeObserver.disconnect();
@@ -481,6 +489,7 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
             href={`https://www.google.com/maps/dir/?api=1&destination=${routeTargetDevice.lat},${routeTargetDevice.lng}`}
             target="_blank"
             rel="noopener noreferrer"
+            onClick={() => onExternalMapOpen?.()}
             className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
           >
             <ExternalLink className="w-3.5 h-3.5" />
@@ -564,6 +573,7 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
               href={`https://maps.google.com/?q=${selectedDevice.lat},${selectedDevice.lng}`}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={() => onExternalMapOpen?.()}
               className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
             >
               <ExternalLink className="w-3.5 h-3.5" />

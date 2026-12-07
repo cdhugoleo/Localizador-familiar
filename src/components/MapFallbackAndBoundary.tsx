@@ -31,6 +31,7 @@ interface MapFallbackViewProps {
   onRequestLocationToDevice?: (device: FamilyDevice) => void;
   requestingLocationDeviceId?: string | null;
   onRetryMap?: () => void;
+  onExternalMapOpen?: () => void;
 }
 
 export const MapFallbackView: React.FC<MapFallbackViewProps> = ({
@@ -43,6 +44,7 @@ export const MapFallbackView: React.FC<MapFallbackViewProps> = ({
   onRequestLocationToDevice,
   requestingLocationDeviceId,
   onRetryMap,
+  onExternalMapOpen,
 }) => {
   useRelativeTimeTick(15_000);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -206,7 +208,10 @@ export const MapFallbackView: React.FC<MapFallbackViewProps> = ({
                         href={`https://maps.google.com/?q=${device.lat},${device.lng}`}
                         target="_blank"
                         rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onExternalMapOpen?.();
+                        }}
                         className="flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />

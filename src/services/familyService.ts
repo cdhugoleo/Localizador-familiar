@@ -4,7 +4,7 @@ import {
   arrayUnion,
   doc,
   getDoc,
-  increment,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -763,19 +763,18 @@ export async function recordCircleMapLoad(
   if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(dateKey)) return;
   try {
     const circleRef = doc(db, 'circles', circle.circleId);
-    if (circle.mapUsageDate === dateKey && typeof circle.mapUsageCount === 'number') {
-      await updateDoc(circleRef, {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(circleRef);
+      if (!snap.exists()) return;
+      const data = snap.data() as Partial<FamilyCircle>;
+      const sameDay =
+        data.mapUsageDate === dateKey && typeof data.mapUsageCount === 'number';
+      tx.update(circleRef, {
         mapUsageDate: dateKey,
-        mapUsageCount: increment(1),
+        mapUsageCount: sameDay ? (data.mapUsageCount as number) + 1 : 1,
         updatedAt: serverTimestamp(),
       });
-    } else {
-      await updateDoc(circleRef, {
-        mapUsageDate: dateKey,
-        mapUsageCount: 1,
-        updatedAt: serverTimestamp(),
-      });
-    }
+    });
   } catch (error) {
     console.warn('Não foi possível registrar contador diário do mapa:', error);
   }

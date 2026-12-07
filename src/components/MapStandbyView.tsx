@@ -42,6 +42,7 @@ interface MapStandbyViewProps {
   onRequestRouteToDevice: (device: FamilyDevice) => void;
   onRequestLocationToDevice?: (device: FamilyDevice) => void;
   requestingLocationDeviceId?: string | null;
+  onExternalMapOpen?: () => void;
 }
 
 export const MapStandbyView: React.FC<MapStandbyViewProps> = ({
@@ -58,6 +59,7 @@ export const MapStandbyView: React.FC<MapStandbyViewProps> = ({
   onRequestRouteToDevice,
   onRequestLocationToDevice,
   requestingLocationDeviceId,
+  onExternalMapOpen,
 }) => {
   useRelativeTimeTick(15_000);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -105,21 +107,12 @@ export const MapStandbyView: React.FC<MapStandbyViewProps> = ({
             <div className="space-y-1.5 min-w-0">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                 <span>Mapa em espera</span>
-                {mapsConfigured ? (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      Uso hoje: {effectiveMapCount} / {DAILY_MAP_QUOTA_LIMIT}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>Reinicia às {resetTimeLocal}</span>
-                  </>
-                ) : (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>Mapa interativo integrado pronto</span>
-                  </>
-                )}
+                <span aria-hidden="true">·</span>
+                <span>
+                  Uso hoje: {effectiveMapCount} / {DAILY_MAP_QUOTA_LIMIT}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>Reinicia às {resetTimeLocal}</span>
               </div>
               <h2 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-100 text-balance">
                 Posições da família sem abrir o mapa automaticamente
@@ -269,7 +262,10 @@ export const MapStandbyView: React.FC<MapStandbyViewProps> = ({
                         href={`https://maps.google.com/?q=${device.lat},${device.lng}`}
                         target="_blank"
                         rel="noopener noreferrer"
-                        onClick={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onExternalMapOpen?.();
+                        }}
                         className="min-h-[40px] flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
