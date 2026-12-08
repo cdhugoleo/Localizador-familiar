@@ -164,6 +164,7 @@ export function getBestCurrentPosition(options?: {
     let highResult: GeoFixResult | null = null;
     let netResult: GeoFixResult | null = null;
     let graceTimer: number | null = null;
+    let hardTimer: number | null = null;
 
     const finish = (result: GeoFixResult | null) => {
       if (settled) return;
@@ -172,8 +173,16 @@ export function getBestCurrentPosition(options?: {
         window.clearTimeout(graceTimer);
         graceTimer = null;
       }
+      if (hardTimer !== null) {
+        window.clearTimeout(hardTimer);
+        hardTimer = null;
+      }
       resolve(result);
     };
+
+    hardTimer = window.setTimeout(() => {
+      finish(highResult ?? netResult);
+    }, Math.max(primaryTimeout, fallbackTimeout) + 600);
 
     const tryPickBest = () => {
       if (settled) return;

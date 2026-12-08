@@ -1459,6 +1459,7 @@ export default function App() {
     }
     if (!user || !circle || !myDevice) return;
     setQuickCheckInBusy(true);
+    setDistressError(null);
     try {
       await createFamilyCheckIn({
         user,
@@ -1469,6 +1470,12 @@ export default function App() {
       });
       setActiveTab('history');
       setMobileDrawerOpen(true);
+    } catch (err) {
+      setDistressError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível enviar o check-in agora.'
+      );
     } finally {
       setQuickCheckInBusy(false);
     }
@@ -1517,7 +1524,7 @@ export default function App() {
     }
   };
 
-  const handleTriggerDistressNow = async () => {
+  const handleTriggerDistressNow = async (customMessage?: string) => {
     if (distressSending) return;
     if (!user || !circle || !myDevice) {
       setDistressError('Seu aparelho ainda não está conectado ao círculo.');
@@ -1526,11 +1533,31 @@ export default function App() {
     setDistressError(null);
     setDistressSending(true);
     try {
-      const fix = await acquireSharedGeoFix(true);
-      const coords = fix?.coords ?? currentCoords ?? {
-        lat: myDevice.lat,
-        lng: myDevice.lng,
-      };
+      const hasFallbackCoords = Boolean(
+        currentCoords || latestWatchFixRef.current || myDevice.lat || myDevice.lng
+      );
+      const fixPromise = acquireSharedGeoFix(true);
+      const fix = hasFallbackCoords
+        ? await Promise.race([
+            fixPromise,
+            new Promise<null>((resolve) =>
+              window.setTimeout(() => resolve(null), 2200)
+            ),
+          ])
+        : await fixPromise;
+
+      const recentWatch =
+        latestWatchFixRef.current &&
+        Date.now() - latestWatchFixRef.current.at < 120_000
+          ? latestWatchFixRef.current
+          : null;
+
+      const coords = fix?.coords ??
+        recentWatch?.coords ??
+        currentCoords ?? {
+          lat: myDevice.lat,
+          lng: myDevice.lng,
+        };
       if (fix) {
         setCurrentCoords(fix.coords);
       }
@@ -1539,31 +1566,37 @@ export default function App() {
         ...myDevice,
         lat: coords.lat,
         lng: coords.lng,
-        accuracy: fix?.accuracy ?? myDevice.accuracy,
+        accuracy: fix?.accuracy ?? recentWatch?.accuracy ?? myDevice.accuracy,
         sharingEnabled: true,
       };
 
-      await updateDeviceTelemetry({
+      void updateDeviceTelemetry({
         circleId: circle.circleId,
         deviceId: myDevice.deviceId,
         lat: coords.lat,
         lng: coords.lng,
-        accuracy: fix?.accuracy ?? (myDevice.accuracy || 20),
+        accuracy:
+          fix?.accuracy ?? recentWatch?.accuracy ?? (myDevice.accuracy || 20),
         batteryLevel: myDevice.batteryLevel,
         isCharging: myDevice.isCharging,
-        speedKmh: fix?.speedKmh ?? 0,
+        speedKmh: fix?.speedKmh ?? recentWatch?.speedKmh ?? 0,
         movementState: 'stationary',
         addressLabel: 'Pedido de socorro enviado (GPS / Wi-Fi / Rede móvel)',
         sharingEnabled: true,
-      });
+      }).catch(() => {});
       setSharingEnabled(true);
+
+      const cleanCustom = customMessage?.trim();
+      const distressMessage = cleanCustom
+        ? `PEDIDO DE SOCORRO: ${cleanCustom}`
+        : 'PEDIDO DE SOCORRO: Preciso de ajuda na minha localização atual.';
 
       await createFamilyCheckIn({
         user,
         circle,
         device: updatedDevice,
         type: 'attention',
-        message: 'PEDIDO DE SOCORRO: Preciso de ajuda na minha localização atual.',
+        message: distressMessage,
       });
 
       setDistressSentBanner(
@@ -2034,6 +2067,52 @@ export default function App() {
         </div>
 
         <div className="flex-1 flex min-h-0 relative">
+          {latestCheckInNotice && incomingAlertsFromOthers.length === 0 && (
+            <div
+              role="status"
+              className="absolute top-3 left-3 right-3 sm:left-auto sm:right-3 sm:w-80 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border border-teal-200 dark:border-teal-800 shadow-lg rounded-xl p-3 z-40 flex items-start gap-2.5"
+            >
+              <CheckCircle2 className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {latestCheckInNotice.type === 'zone_entry'
+                      ? `Zona Segura · ${latestCheckInNotice.memberName}`
+                      : `Check-in · ${latestCheckInNotice.memberName}`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLatestCheckInNotice(null)}
+                    aria-label="Fechar notificação de check-in"
+                    className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-snug">
+                  {latestCheckInNotice.message}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFocusTarget({
+                      lat: latestCheckInNotice.lat,
+                      lng: latestCheckInNotice.lng,
+                    });
+                    setSelectedDeviceId(latestCheckInNotice.deviceId);
+                    setMapOpened(true);
+                    setMobileDrawerOpen(false);
+                    setLatestCheckInNotice(null);
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300"
+                >
+                  <MapPin className="w-3 h-3" />
+                  Ver no mapa
+                </button>
+              </div>
+            </div>
+          )}
+
           <aside
             className={`${
               mobileDrawerOpen
@@ -2130,7 +2209,9 @@ export default function App() {
                     setMapOpened(true);
                     setMobileDrawerOpen(false);
                   }}
-                  onTriggerDistress={() => void handleTriggerDistressNow()}
+                  onTriggerDistress={(customMsg) =>
+                    handleTriggerDistressNow(customMsg)
+                  }
                   distressSending={distressSending}
                   onRequestFamilyLocationNow={() =>
                     void handleRequestLocationNow()
@@ -2168,52 +2249,6 @@ export default function App() {
           </aside>
 
           <main className="flex-1 min-w-0 h-full relative">
-            {latestCheckInNotice && incomingAlertsFromOthers.length === 0 && (
-              <div
-                role="status"
-                className="absolute top-3 left-3 right-3 sm:left-auto sm:right-3 sm:w-80 bg-white/95 dark:bg-slate-900/95 backdrop-blur-sm border border-slate-200 dark:border-slate-700 shadow-lg rounded-xl p-3 z-20 flex items-start gap-2.5"
-              >
-                <CheckCircle2 className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" />
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                      {latestCheckInNotice.type === 'zone_entry'
-                        ? `Zona Segura · ${latestCheckInNotice.memberName}`
-                        : `Check-in · ${latestCheckInNotice.memberName}`}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setLatestCheckInNotice(null)}
-                      aria-label="Fechar notificação de check-in"
-                      className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-snug">
-                    {latestCheckInNotice.message}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setFocusTarget({
-                        lat: latestCheckInNotice.lat,
-                        lng: latestCheckInNotice.lng,
-                      });
-                      setSelectedDeviceId(latestCheckInNotice.deviceId);
-                      setMapOpened(true);
-                      setMobileDrawerOpen(false);
-                      setLatestCheckInNotice(null);
-                    }}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300"
-                  >
-                    <MapPin className="w-3 h-3" />
-                    Ver no mapa
-                  </button>
-                </div>
-              </div>
-            )}
-
             {!mapOpened ? (
               <MapStandbyView
                 circle={circle}

@@ -9,10 +9,16 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.MediaPlayer
+import android.media.RingtoneManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationCallback
@@ -44,7 +50,9 @@ class LocationForegroundService : Service() {
         const val NOTIF_ID = 4101
         const val ACTION_STOP = "com.segurancafamiliar.app.STOP_TRACKING"
         const val ACTION_REFRESH_TOKEN = "com.segurancafamiliar.app.REFRESH_TOKEN"
+        const val ACTION_STOP_FALLBACK_ALARM = "com.segurancafamiliar.app.STOP_FALLBACK_ALARM"
         const val EXTRA_TOKEN = "id_token"
+        const val FALLBACK_ALARM_NOTIF_ID = 9111
 
         private val triggeredAlertIds = HashSet<String>()
         private val respondedRequestIds = HashSet<String>()
@@ -91,6 +99,8 @@ class LocationForegroundService : Service() {
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private var locationCallback: LocationCallback? = null
     private var alertPollTimer: java.util.Timer? = null
+    private var fallbackAlarmPlayer: MediaPlayer? = null
+    private var fallbackVibrator: Vibrator? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -102,12 +112,17 @@ class LocationForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stopFallbackDistressAlarm()
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean(KEY_ENABLED, false)
                     .apply()
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_STOP_FALLBACK_ALARM -> {
+                stopFallbackDistressAlarm()
+                return START_STICKY
             }
             ACTION_REFRESH_TOKEN -> {
                 val newToken = intent.getStringExtra(EXTRA_TOKEN) ?: ""
@@ -412,10 +427,15 @@ class LocationForegroundService : Service() {
                             putExtra("deviceName", deviceName)
                             putExtra("message", message)
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            startForegroundService(alarmIntent)
-                        } else {
-                            startService(alarmIntent)
+                        val startedDedicated = runCatching {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                startForegroundService(alarmIntent)
+                            } else {
+                                startService(alarmIntent)
+                            }
+                        }.isSuccess
+                        if (!startedDedicated) {
+                            startFallbackDistressAlarm(memberName, deviceName, message)
                         }
                     }
                 } else if ((type == "checkin" || type == "zone_entry") && (nowMs - createdMs) < 5 * 60 * 1000L) {
@@ -459,9 +479,111 @@ class LocationForegroundService : Service() {
                 val lastBridgeMs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .getLong(KEY_LAST_BRIDGE_ALARM_MS, 0L)
                 if ((nowMs - lastBridgeMs) > 25_000L) {
-                    stopService(Intent(this, SocorroAlarmService::class.java))
+                    runCatching { stopService(Intent(this, SocorroAlarmService::class.java)) }
+                    stopFallbackDistressAlarm()
                 }
             }
+        }
+    }
+
+    private fun startFallbackDistressAlarm(
+        memberName: String,
+        deviceName: String,
+        message: String
+    ) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                SocorroAlarmService.CHANNEL_ID,
+                "Alertas de Socorro",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alarme sonoro contínuo para Pedido de Socorro da família."
+                enableVibration(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setBypassDnd(true)
+            }
+            nm.createNotificationChannel(ch)
+        }
+        val openIntent = PendingIntent.getActivity(
+            this,
+            9111,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            9112,
+            Intent(this, LocationForegroundService::class.java).apply {
+                action = ACTION_STOP_FALLBACK_ALARM
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, SocorroAlarmService.CHANNEL_ID)
+            .setContentTitle("SOCORRO! $memberName ($deviceName)")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setFullScreenIntent(openIntent, true)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Silenciar aqui", stopIntent)
+            .build()
+        nm.notify(FALLBACK_ALARM_NOTIF_ID, notif)
+
+        if (fallbackAlarmPlayer?.isPlaying == true) return
+        val alarmAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val resId = resources.getIdentifier("socorro_alarme", "raw", packageName)
+        runCatching {
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(alarmAttrs)
+            if (resId != 0) {
+                val afd = resources.openRawResourceFd(resId)
+                mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                afd.close()
+            } else {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                    ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+                mp.setDataSource(this, uri)
+            }
+            mp.isLooping = true
+            mp.prepare()
+            mp.start()
+            fallbackAlarmPlayer = mp
+        }
+        val pattern = longArrayOf(0, 500, 150, 500, 150, 500)
+        fallbackVibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            fallbackVibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
+        } else {
+            @Suppress("DEPRECATION")
+            fallbackVibrator?.vibrate(pattern, 0)
+        }
+    }
+
+    private fun stopFallbackDistressAlarm() {
+        runCatching {
+            fallbackAlarmPlayer?.stop()
+            fallbackAlarmPlayer?.release()
+        }
+        fallbackAlarmPlayer = null
+        runCatching { fallbackVibrator?.cancel() }
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(FALLBACK_ALARM_NOTIF_ID)
         }
     }
 
@@ -520,6 +642,7 @@ class LocationForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        stopFallbackDistressAlarm()
         alertPollTimer?.cancel()
         locationCallback?.let { fusedClient.removeLocationUpdates(it) }
         super.onDestroy()

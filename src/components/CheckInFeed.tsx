@@ -17,7 +17,7 @@ interface CheckInFeedProps {
   myDevice: FamilyDevice | null;
   checkIns: FamilyCheckIn[];
   onFocusCoords: (coords: LatLngLiteral) => void;
-  onTriggerDistress: () => void;
+  onTriggerDistress: (customMessage?: string) => void | Promise<void>;
   distressSending?: boolean;
   onRequestFamilyLocationNow?: () => void;
   requestingFamilyLocation?: boolean;
@@ -97,7 +97,7 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
             maxLength={160}
             value={message}
             onChange={(e) => setMessage(e.target.value)}
-            placeholder="Enviar aviso rápido ao círculo..."
+            placeholder="Mensagem de check-in ou pedido de socorro..."
             className="flex-1 min-w-0 px-3 py-2 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
           />
           <button
@@ -141,13 +141,20 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
         <button
           type="button"
           disabled={submitting || distressSending}
-          onClick={onTriggerDistress}
+          onClick={() => {
+            const custom = message.trim() || undefined;
+            void Promise.resolve(onTriggerDistress(custom)).then(() => {
+              if (custom) setMessage('');
+            });
+          }}
           className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-red-800 dark:text-red-200 bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-900/50 border border-red-200 dark:border-red-900 rounded-lg transition-colors disabled:opacity-60"
         >
           <BellRing className="w-3.5 h-3.5" />
           {distressSending
             ? 'Enviando Pedido de Socorro...'
-            : 'Enviar Pedido de Socorro agora'}
+            : message.trim()
+              ? 'Enviar Socorro com esta mensagem'
+              : 'Enviar Pedido de Socorro agora'}
         </button>
 
         {errorMsg && (

@@ -578,6 +578,10 @@ export async function createFamilyCheckIn(params: {
   const lat = clampNumber(params.device.lat, -90, 90);
   const lng = clampNumber(params.device.lng, -180, 180);
 
+  const memberUids = Array.from(
+    new Set([params.user.uid, ...(params.circle.memberUids ?? [])].filter(Boolean))
+  ).slice(0, BLUEPRINT_LIMITS.MAX_MEMBERS);
+
   try {
     await setDoc(doc(db, 'circles', params.circle.circleId, 'checkIns', checkInId), {
       checkInId,
@@ -591,7 +595,7 @@ export async function createFamilyCheckIn(params: {
       message: cleanMessage,
       lat,
       lng,
-      circleMemberUids: params.circle.memberUids.slice(0, BLUEPRINT_LIMITS.MAX_MEMBERS),
+      circleMemberUids: memberUids,
       createdAt: serverTimestamp(),
     });
     void dispatchCircleWebPush({

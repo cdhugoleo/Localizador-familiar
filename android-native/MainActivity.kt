@@ -51,7 +51,7 @@ class MainActivity : BridgeActivity() {
         private const val OTA_PREFS = "sf_ota_prefs"
         private const val KEY_OTA_DIR = "active_bundle_dir"
         private const val KEY_OTA_VERSION = "active_bundle_version"
-        private const val NATIVE_VERSION = 3
+        private const val NATIVE_VERSION = 4
         private const val BRAND_BLUE_HEX = "#1D4ED8"
         private const val TEST_CHANNEL_ID = "sf_test_notifications"
     }
@@ -780,12 +780,6 @@ class MainActivity : BridgeActivity() {
                     prefs.edit().putString(LocationForegroundService.KEY_CONFIG_JSON, obj.toString()).apply()
                 }
             }
-            if (!prefs.getBoolean(LocationForegroundService.KEY_ENABLED, false)) return
-            val svcIntent = Intent(this@MainActivity, LocationForegroundService::class.java).apply {
-                action = LocationForegroundService.ACTION_REFRESH_TOKEN
-                putExtra(LocationForegroundService.EXTRA_TOKEN, idToken)
-            }
-            runCatching { startService(svcIntent) }
         }
 
         @JavascriptInterface
@@ -810,12 +804,20 @@ class MainActivity : BridgeActivity() {
 
         @JavascriptInterface
         fun stopDistressAlarm() {
-            getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
+            val prefs = getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
+            prefs.edit()
                 .putLong(LocationForegroundService.KEY_LAST_BRIDGE_ALARM_MS, 0L)
                 .apply()
             runCatching {
                 stopService(Intent(this@MainActivity, SocorroAlarmService::class.java))
+            }
+            if (prefs.getBoolean(LocationForegroundService.KEY_ENABLED, false)) {
+                runCatching {
+                    val stopFallbackIntent = Intent(this@MainActivity, LocationForegroundService::class.java).apply {
+                        action = LocationForegroundService.ACTION_STOP_FALLBACK_ALARM
+                    }
+                    startService(stopFallbackIntent)
+                }
             }
         }
     }
