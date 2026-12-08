@@ -483,7 +483,11 @@ class MainActivity : BridgeActivity() {
                     "${packageName}.fileprovider",
                     apkFile
                 )
-                emitUpdateStatus("apk_ready", "APK baixado! Confirme a instalação na tela do Android.", remoteBundleVer)
+                emitUpdateStatus(
+                    "apk_ready",
+                    "APK baixado! Confirme a instalação na tela do Android. Se surgir aviso de conflito com uma versão anterior, desinstale o app antigo antes de instalar este.",
+                    remoteBundleVer
+                )
                 runOnUiThread {
                     val installIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(apkUri, "application/vnd.android.package-archive")

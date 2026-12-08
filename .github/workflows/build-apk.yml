@@ -62,7 +62,15 @@ jobs:
       - name: Instalar Capacitor Android
         run: npm install --no-save --legacy-peer-deps @capacitor/core@^7.0.0 @capacitor/cli@^7.0.0 @capacitor/android@^7.0.0
 
+      - name: Preservar chave de assinatura do APK entre builds
+        uses: actions/cache@v5
+        with:
+          path: ~/.android/debug.keystore
+          key: sf-android-debug-keystore-${{ github.repository_id }}-v1
+
       - name: Integrar serviços nativos de localização e alarme
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
         run: node scripts/prepare-android-apk.mjs
 
       - name: Compilar APK de instalação (Debug)

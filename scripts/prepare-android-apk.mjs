@@ -101,6 +101,15 @@ if (!appGradle.includes('play-services-location')) {
     `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation 'androidx.browser:browser:1.8.0'\n    implementation "androidx.core:core-ktx:$androidxCoreVersion"`
   );
 }
+
+const buildNumber = Math.max(2, Number(process.env.GITHUB_RUN_NUMBER || 2));
+if (/versionCode\s+\d+/.test(appGradle)) {
+  appGradle = appGradle.replace(/versionCode\s+\d+/, `versionCode ${buildNumber}`);
+}
+if (/versionName\s+"[^"]*"/.test(appGradle)) {
+  appGradle = appGradle.replace(/versionName\s+"[^"]*"/, `versionName "1.0.${buildNumber}"`);
+}
+
 fs.writeFileSync(appGradlePath, appGradle, 'utf8');
 
 // 5. Merge permissions, lockscreen flags, services, and BootReceiver into Capacitor AndroidManifest.xml
