@@ -32,8 +32,10 @@ export interface NativeUpdateStatus {
 
 export interface NativeAppVersionInfo {
   nativeVersion: number;
+  bundledVersion?: string;
   otaVersion: string;
   otaActive: boolean;
+  githubRepo?: string;
 }
 
 export interface SegurancaFamiliarAndroidInterface {
@@ -47,6 +49,10 @@ export interface SegurancaFamiliarAndroidInterface {
   requestNativeNotificationPermission?: () => void;
   isIgnoringBatteryOptimizations?: () => boolean;
   requestIgnoreBatteryOptimizations?: () => void;
+  canScheduleExactAlarms?: () => boolean;
+  requestExactAlarmPermission?: () => void;
+  hasBackgroundLocationPermission?: () => boolean;
+  requestBackgroundLocationPermission?: () => void;
   showTestNativeNotification?: () => void;
   showFamilyNotification?: (payloadJson: string) => void;
   getAppVersionInfo?: () => string;
@@ -296,6 +302,50 @@ export function requestNativeIgnoreBatteryOptimizations(): void {
   if (!bridge) return;
   try {
     bridge.requestIgnoreBatteryOptimizations?.();
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
+export function canNativeScheduleExactAlarms(): boolean {
+  const bridge = getBridge();
+  if (!bridge) return true;
+  try {
+    return bridge.canScheduleExactAlarms
+      ? Boolean(bridge.canScheduleExactAlarms())
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+export function requestNativeExactAlarmPermission(): void {
+  const bridge = getBridge();
+  if (!bridge) return;
+  try {
+    bridge.requestExactAlarmPermission?.();
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
+export function hasNativeBackgroundLocationPermission(): boolean {
+  const bridge = getBridge();
+  if (!bridge) return true;
+  try {
+    return bridge.hasBackgroundLocationPermission
+      ? Boolean(bridge.hasBackgroundLocationPermission())
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+export function requestNativeBackgroundLocationPermission(): void {
+  const bridge = getBridge();
+  if (!bridge) return;
+  try {
+    bridge.requestBackgroundLocationPermission?.();
   } catch {
     // Ignore bridge errors
   }

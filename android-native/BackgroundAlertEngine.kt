@@ -48,8 +48,9 @@ object BackgroundAlertEngine {
     const val KEY_LAST_FULL_QUERY_MS = "last_full_query_ms"
     const val KEY_HAS_ACTIVE_DISTRESS = "has_active_distress"
     const val KEY_LAST_POLL_MS = "last_poll_ms"
+    const val KEY_SILENCED_ALARM_ID = "silenced_alarm_id"
 
-    const val ALARM_CHANNEL_ID = "sf_socorro_alarm_channel_v2"
+    const val ALARM_CHANNEL_ID = "sf_socorro_alarm_channel_v3"
     const val CHECKIN_CHANNEL_ID = "sf_family_checkins_channel"
     const val ALARM_NOTIF_ID = 9112
     const val WORK_NAME = "sf_alert_check_work"
@@ -153,6 +154,28 @@ object BackgroundAlertEngine {
         }
     }
 
+    fun markAlarmSilenced(context: Context, checkInId: String) {
+        if (checkInId.isBlank()) return
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SILENCED_ALARM_ID, checkInId)
+            .apply()
+    }
+
+    fun isAlarmSilenced(context: Context, checkInId: String): Boolean {
+        if (checkInId.isBlank()) return false
+        val silencedId = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_SILENCED_ALARM_ID, "") ?: ""
+        return silencedId == checkInId
+    }
+
+    fun clearSilencedAlarm(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_SILENCED_ALARM_ID)
+            .apply()
+    }
+
     fun postDistressNotification(
         context: Context,
         checkInId: String,
@@ -176,6 +199,7 @@ object BackgroundAlertEngine {
             9113,
             Intent(context, LocationForegroundService::class.java).apply {
                 action = LocationForegroundService.ACTION_STOP_FALLBACK_ALARM
+                putExtra("checkInId", checkInId)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -193,6 +217,8 @@ object BackgroundAlertEngine {
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Silenciar aqui", stopIntent)
             .build()
+        // Keep SOS notification sound repeating continuously even if background service start is blocked on Android 12+
+        notif.flags = notif.flags or Notification.FLAG_INSISTENT
         nm.notify(ALARM_NOTIF_ID, notif)
     }
 
@@ -514,6 +540,8 @@ object BackgroundAlertEngine {
                 hasActiveDistressCached ||
                 (nowMs - lastFullQueryMs) >= 180_000L
 
+            var pendingCircleMarker = ""
+
             if (!shouldRunFullQuery) {
                 val circleUrl =
                     "https://firestore.googleapis.com/v1/projects/$projectId/databases/$databaseId/documents/circles/$circleId"
@@ -522,9 +550,11 @@ object BackgroundAlertEngine {
                     return runCatching {
                         val conn = (URL(circleUrl).openConnection() as HttpURLConnection).apply {
                             requestMethod = "GET"
+                            useCaches = false
                             connectTimeout = 8000
                             readTimeout = 8000
                             setRequestProperty("Authorization", "Bearer $token")
+                            setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
                         }
                         val code = conn.responseCode
                         val text = if (code in 200..299) {
@@ -554,7 +584,8 @@ object BackgroundAlertEngine {
                         ?.optString("stringValue") ?: ""
                     val prevMarker = prefs.getString(KEY_LAST_SEEN_EVENT_MARKER, "") ?: ""
                     if (remoteMarker.isNotBlank() && remoteMarker != prevMarker) {
-                        prefs.edit().putString(KEY_LAST_SEEN_EVENT_MARKER, remoteMarker).apply()
+                        // Only commit remoteMarker after fetchQuery() below succeeds
+                        pendingCircleMarker = remoteMarker
                         shouldRunFullQuery = true
                     } else if (remoteMarker.isNotBlank()) {
                         return PollOutcome(hasActiveIncomingDistress = false)
@@ -588,11 +619,13 @@ object BackgroundAlertEngine {
                 return runCatching {
                     val conn = (URL(queryEndpoint).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
+                        useCaches = false
                         connectTimeout = 8000
                         readTimeout = 8000
                         doOutput = true
                         setRequestProperty("Authorization", "Bearer $token")
                         setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
                     }
                     OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(queryBody) }
                     val code = conn.responseCode
@@ -617,7 +650,11 @@ object BackgroundAlertEngine {
                 }
             }
             val safeRaw = raw?.takeIf { it.isNotBlank() && code in 200..299 } ?: return null
-            prefs.edit().putLong(KEY_LAST_FULL_QUERY_MS, nowMs).apply()
+            val editor = prefs.edit().putLong(KEY_LAST_FULL_QUERY_MS, nowMs)
+            if (pendingCircleMarker.isNotBlank()) {
+                editor.putString(KEY_LAST_SEEN_EVENT_MARKER, pendingCircleMarker)
+            }
+            editor.apply()
 
             val arr = runCatching { JSONArray(safeRaw) }.getOrNull() ?: return null
             val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
@@ -663,7 +700,9 @@ object BackgroundAlertEngine {
                         activeDeviceName = deviceName
                         activeMessage = message
                     }
-                    if (!markAndCheckEventNotified(context, "alarm_$checkInId")) {
+                    if (!markAndCheckEventNotified(context, "alarm_$checkInId") &&
+                        !isAlarmSilenced(context, checkInId)
+                    ) {
                         activeAlarmIds.add(checkInId)
                         postDistressNotification(context, checkInId, memberName, deviceName, message)
                         val alarmIntent = Intent(context, SocorroAlarmService::class.java).apply {
@@ -720,6 +759,7 @@ object BackgroundAlertEngine {
             prefs.edit().putBoolean(KEY_HAS_ACTIVE_DISTRESS, hasActiveIncomingDistress).apply()
 
             if (!hasActiveIncomingDistress) {
+                clearSilencedAlarm(context)
                 val lastBridgeMs = prefs.getLong(KEY_LAST_BRIDGE_ALARM_MS, 0L)
                 if ((nowMs - lastBridgeMs) > 25_000L) {
                     runCatching { context.stopService(Intent(context, SocorroAlarmService::class.java)) }

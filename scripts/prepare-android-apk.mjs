@@ -115,6 +115,25 @@ if (/versionName\s+"[^"]*"/.test(appGradle)) {
 
 fs.writeFileSync(appGradlePath, appGradle, 'utf8');
 
+// 4b. Write bundled build metadata into res/values/sf_build_info.xml
+const resValuesDir = path.join(androidDir, 'app', 'src', 'main', 'res', 'values');
+fs.mkdirSync(resValuesDir, { recursive: true });
+const githubRepo = (process.env.GITHUB_REPOSITORY || '').trim();
+const escapedRepo = githubRepo
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;');
+fs.writeFileSync(
+  path.join(resValuesDir, 'sf_build_info.xml'),
+  `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sf_bundled_version" translatable="false">${buildNumber}</string>
+    <string name="sf_github_repo" translatable="false">${escapedRepo}</string>
+</resources>
+`,
+  'utf8'
+);
+
 // 5. Merge permissions, lockscreen flags, services, and BootReceiver into Capacitor AndroidManifest.xml
 const manifestPath = path.join(
   androidDir,
@@ -142,6 +161,7 @@ const requiredPermissions = [
   'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.REQUEST_INSTALL_PACKAGES',
+  'android.permission.SCHEDULE_EXACT_ALARM',
 ];
 
 const missingPerms = requiredPermissions

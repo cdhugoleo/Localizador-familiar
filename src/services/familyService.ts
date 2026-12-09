@@ -770,7 +770,10 @@ export async function createFamilyCheckIn(params: {
     }
   }
 
-  void signalCircleLastCheckIn(params.user, params.circle.circleId, checkInId);
+  await Promise.race([
+    signalCircleLastCheckIn(params.user, params.circle.circleId, checkInId),
+    new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
+  ]);
   void dispatchCircleWebPush({
     user: params.user,
     circle: params.circle,
@@ -945,11 +948,14 @@ export async function acknowledgeDistressAlert(params: {
         ],
       });
       if (restRes.ok) {
-        void signalCircleLastCheckIn(
-          params.user,
-          params.circleId,
-          `ack_${params.checkInId}`
-        );
+        await Promise.race([
+          signalCircleLastCheckIn(
+            params.user,
+            params.circleId,
+            `ack_${params.checkInId}`
+          ),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
         return;
       }
       if (restRes.status === 400 || restRes.status === 403) {
@@ -978,11 +984,14 @@ export async function acknowledgeDistressAlert(params: {
         acknowledgedAt: serverTimestamp(),
       }
     );
-    void signalCircleLastCheckIn(
-      params.user,
-      params.circleId,
-      `ack_${params.checkInId}`
-    );
+    await Promise.race([
+      signalCircleLastCheckIn(
+        params.user,
+        params.circleId,
+        `ack_${params.checkInId}`
+      ),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+    ]);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

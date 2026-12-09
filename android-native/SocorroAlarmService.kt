@@ -23,6 +23,9 @@ class SocorroAlarmService : Service() {
         const val CHANNEL_ID = BackgroundAlertEngine.ALARM_CHANNEL_ID
         const val NOTIF_ID = 9110
         const val ACTION_STOP_ALARM = "com.segurancafamiliar.app.STOP_ALARM"
+
+        @Volatile
+        var isRunning: Boolean = false
     }
 
     private var player: MediaPlayer? = null
@@ -35,23 +38,40 @@ class SocorroAlarmService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_ALARM) {
+            val silencedId = intent.getStringExtra("checkInId") ?: ""
+            if (silencedId.isNotBlank()) {
+                BackgroundAlertEngine.markAlarmSilenced(this, silencedId)
+            }
             stopAlarmPlayback()
             BackgroundAlertEngine.cancelDistressNotification(this)
+            if (BackgroundAlertEngine.isTrackingEnabled(this)) {
+                runCatching {
+                    startService(
+                        Intent(this, LocationForegroundService::class.java).apply {
+                            action = LocationForegroundService.ACTION_STOP_FALLBACK_ALARM
+                            putExtra("checkInId", silencedId)
+                        }
+                    )
+                }
+            }
+            isRunning = false
             stopSelf()
             return START_NOT_STICKY
         }
 
+        val checkInId = intent?.getStringExtra("checkInId") ?: ""
         val memberName = intent?.getStringExtra("memberName") ?: "Familiar"
         val deviceName = intent?.getStringExtra("deviceName") ?: "Celular"
         val message = intent?.getStringExtra("message") ?: "Pedido de Socorro ativo!"
 
-        val notif = buildAlarmNotification(memberName, deviceName, message)
+        val notif = buildAlarmNotification(checkInId, memberName, deviceName, message)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
         } else {
             startForeground(NOTIF_ID, notif)
         }
 
+        isRunning = true
         startAlarmPlayback()
         return START_STICKY
     }
@@ -113,6 +133,7 @@ class SocorroAlarmService : Service() {
     }
 
     private fun buildAlarmNotification(
+        checkInId: String,
         memberName: String,
         deviceName: String,
         message: String
@@ -122,6 +143,7 @@ class SocorroAlarmService : Service() {
             1,
             Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("checkInId", checkInId)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -129,7 +151,10 @@ class SocorroAlarmService : Service() {
         val stopIntent = PendingIntent.getService(
             this,
             2,
-            Intent(this, SocorroAlarmService::class.java).apply { action = ACTION_STOP_ALARM },
+            Intent(this, SocorroAlarmService::class.java).apply {
+                action = ACTION_STOP_ALARM
+                putExtra("checkInId", checkInId)
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -148,6 +173,7 @@ class SocorroAlarmService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         stopAlarmPlayback()
         super.onDestroy()
     }

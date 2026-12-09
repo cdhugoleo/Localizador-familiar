@@ -15,6 +15,7 @@ import {
   collection,
   doc,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   query,
@@ -124,7 +125,7 @@ type SidebarTab = 'devices' | 'zones' | 'history' | 'privacy';
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 const ALERT_WINDOW_MS = 15 * 60 * 1000;
 const CHECKIN_LIVE_WINDOW_MS = 30 * 60 * 1000;
-const CHECKIN_RESUME_WINDOW_MS = 10 * 60 * 1000;
+const CHECKIN_RESUME_WINDOW_MS = 30 * 60 * 1000;
 const CHECKIN_FIRST_BOOT_WINDOW_MS = 90 * 1000;
 const CHECKIN_NOTIFY_WINDOW_MS = 5 * 60 * 1000;
 
@@ -253,6 +254,7 @@ export default function App() {
   const circleRef = useRef<FamilyCircle | null>(null);
   const myDeviceRef = useRef<FamilyDevice | null>(null);
   const safeZonesRef = useRef<SafeZone[]>([]);
+  const extraMemberUidsRef = useRef<string[]>([]);
   const userRef = useRef<User | null>(null);
   const sharingEnabledRef = useRef(true);
   const [unreadHistoryCount, setUnreadHistoryCount] = useState(0);
@@ -745,13 +747,16 @@ export default function App() {
     const catchUpOnResume = () => {
       if (document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (now - lastResumeSyncRef.current < 15_000) return;
+      if (now - lastResumeSyncRef.current < 10_000) return;
       lastResumeSyncRef.current = now;
-      void getDocs(q)
+      void getDocsFromServer(q)
+        .catch(() => getDocs(q))
         .then((snap) => {
           handleCheckInDocs(snap.docs.map((d) => d.data() as FamilyCheckIn));
         })
-        .catch(() => {});
+        .catch(() => {
+          lastResumeSyncRef.current = 0;
+        });
     };
 
     document.addEventListener('visibilitychange', catchUpOnResume);
@@ -1022,6 +1027,7 @@ export default function App() {
     circleRef.current = circle;
     myDeviceRef.current = myDevice;
     safeZonesRef.current = safeZones;
+    extraMemberUidsRef.current = circleMemberExtraUids;
     userRef.current = user;
     sharingEnabledRef.current = sharingEnabled;
   });
@@ -1235,6 +1241,7 @@ export default function App() {
             device: { ...activeDevice, ...coords },
             type: 'zone_entry',
             message: `Entrou na zona segura: ${zone.name}`,
+            extraMemberUids: extraMemberUidsRef.current,
           });
         }
       }

@@ -89,7 +89,12 @@ class LocationForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_STOP_FALLBACK_ALARM -> {
+                val checkInId = intent.getStringExtra("checkInId") ?: ""
+                if (checkInId.isNotBlank()) {
+                    BackgroundAlertEngine.markAlarmSilenced(this, checkInId)
+                }
                 stopFallbackDistressAlarm()
+                runCatching { stopService(Intent(this, SocorroAlarmService::class.java)) }
                 return START_STICKY
             }
             ACTION_REFRESH_TOKEN -> {
@@ -207,11 +212,18 @@ class LocationForegroundService : Service() {
                 val outcome = BackgroundAlertEngine.pollOnce(this@LocationForegroundService)
                 if (outcome != null) {
                     if (outcome.hasActiveIncomingDistress) {
-                        startFallbackDistressAlarm(
-                            outcome.activeMemberName.ifBlank { "Familiar" },
-                            outcome.activeDeviceName.ifBlank { "Celular" },
-                            outcome.activeMessage.ifBlank { "Pedido de Socorro!" }
+                        val silenced = BackgroundAlertEngine.isAlarmSilenced(
+                            this@LocationForegroundService,
+                            outcome.activeCheckInId
                         )
+                        if (!silenced && !SocorroAlarmService.isRunning) {
+                            startFallbackDistressAlarm(
+                                outcome.activeCheckInId,
+                                outcome.activeMemberName.ifBlank { "Familiar" },
+                                outcome.activeDeviceName.ifBlank { "Celular" },
+                                outcome.activeMessage.ifBlank { "Pedido de Socorro!" }
+                            )
+                        }
                     } else {
                         val lastBridgeMs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                             .getLong(KEY_LAST_BRIDGE_ALARM_MS, 0L)
@@ -225,19 +237,21 @@ class LocationForegroundService : Service() {
     }
 
     private fun startFallbackDistressAlarm(
+        checkInId: String,
         memberName: String,
         deviceName: String,
         message: String
     ) {
-        BackgroundAlertEngine.postDistressNotification(
-            this,
-            "fallback",
-            memberName,
-            deviceName,
-            message
-        )
-
         if (fallbackAlarmPlayer?.isPlaying == true) return
+        if (!BackgroundAlertEngine.markAndCheckEventNotified(this, "fallback_notif_${checkInId}")) {
+            BackgroundAlertEngine.postDistressNotification(
+                this,
+                checkInId.ifBlank { "fallback" },
+                memberName,
+                deviceName,
+                message
+            )
+        }
         val alarmAttrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ALARM)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)

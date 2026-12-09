@@ -1,6 +1,7 @@
 package com.segurancafamiliar.app
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -51,7 +52,8 @@ class MainActivity : BridgeActivity() {
         private const val OTA_PREFS = "sf_ota_prefs"
         private const val KEY_OTA_DIR = "active_bundle_dir"
         private const val KEY_OTA_VERSION = "active_bundle_version"
-        private const val NATIVE_VERSION = 5
+        private const val KEY_OTA_NATIVE_VERSION = "active_bundle_native_version"
+        private const val NATIVE_VERSION = 6
         private const val BRAND_BLUE_HEX = "#1D4ED8"
         private const val TEST_CHANNEL_ID = "sf_test_notifications"
     }
@@ -63,6 +65,12 @@ class MainActivity : BridgeActivity() {
 
     @Volatile
     private var activeAuthNonce: String = ""
+
+    @Volatile
+    private var pendingApkFilePath: String? = null
+
+    @Volatile
+    private var pendingApkRemoteVer: String = ""
 
     private val requestRuntimePerms = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -90,10 +98,24 @@ class MainActivity : BridgeActivity() {
 
         applyProtectiveSystemBars()
 
-        // If a newer OTA web bundle was already downloaded, serve it instead of older bundled assets
+        // Discard any older OTA web bundle when a newer APK or native version is installed
         val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
         val savedOtaDir = otaPrefs.getString(KEY_OTA_DIR, null)
-        if (!savedOtaDir.isNullOrBlank()) {
+        val savedOtaVersion = otaPrefs.getString(KEY_OTA_VERSION, "") ?: ""
+        val savedOtaNativeVer = otaPrefs.getInt(KEY_OTA_NATIVE_VERSION, -1)
+        val bundledBuildVersion = getBundledBuildVersion()
+        val staleOta = !savedOtaDir.isNullOrBlank() && (
+            savedOtaNativeVer != NATIVE_VERSION ||
+                compareVersions(bundledBuildVersion, savedOtaVersion) >= 0
+            )
+        if (staleOta) {
+            runCatching { File(savedOtaDir!!).deleteRecursively() }
+            otaPrefs.edit()
+                .remove(KEY_OTA_DIR)
+                .remove(KEY_OTA_VERSION)
+                .remove(KEY_OTA_NATIVE_VERSION)
+                .apply()
+        } else if (!savedOtaDir.isNullOrBlank()) {
             val dir = File(savedOtaDir)
             if (File(dir, "index.html").exists()) {
                 runCatching { bridge?.setServerBasePath(dir.absolutePath) }
@@ -158,6 +180,22 @@ class MainActivity : BridgeActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleAuthReturnIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val pendingPath = pendingApkFilePath
+        if (!pendingPath.isNullOrBlank()) {
+            val canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                packageManager.canRequestPackageInstalls()
+            if (canInstall) {
+                val apkFile = File(pendingPath)
+                pendingApkFilePath = null
+                if (apkFile.exists() && apkFile.length() > 100_000L) {
+                    launchApkInstaller(apkFile, pendingApkRemoteVer)
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -380,14 +418,56 @@ class MainActivity : BridgeActivity() {
         }
     }
 
+    private fun getBundledBuildVersion(): String {
+        val fromRes = runCatching {
+            val resId = resources.getIdentifier("sf_bundled_version", "string", packageName)
+            if (resId != 0) getString(resId).trim() else ""
+        }.getOrDefault("")
+        if (fromRes.isNotBlank()) return fromRes
+        val pkgVerCode = runCatching {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+        }.getOrDefault(1L)
+        return pkgVerCode.toString()
+    }
+
+    private fun getBundledGithubRepo(): String {
+        return runCatching {
+            val resId = resources.getIdentifier("sf_github_repo", "string", packageName)
+            if (resId != 0) getString(resId).trim() else ""
+        }.getOrDefault("")
+    }
+
+    private fun compareVersions(a: String, b: String): Int {
+        val cleanA = a.trim()
+        val cleanB = b.trim()
+        if (cleanA.isBlank() && cleanB.isBlank()) return 0
+        if (cleanA.isBlank()) return -1
+        if (cleanB.isBlank()) return 1
+        val numA = cleanA.toLongOrNull()
+        val numB = cleanB.toLongOrNull()
+        if (numA != null && numB != null) {
+            return numA.compareTo(numB)
+        }
+        return cleanA.compareTo(cleanB)
+    }
+
     private fun openFollowingRedirects(startUrl: String, acceptHeader: String? = null): HttpURLConnection {
         var currentUrl = startUrl
         for (hop in 0 until 6) {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
+                useCaches = false
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 setRequestProperty("User-Agent", "SegurancaFamiliar-Android")
+                setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
+                setRequestProperty("Pragma", "no-cache")
                 if (!acceptHeader.isNullOrBlank()) {
                     setRequestProperty("Accept", acceptHeader)
                 }
@@ -405,24 +485,56 @@ class MainActivity : BridgeActivity() {
         throw IllegalStateException("Muitos redirecionamentos ao baixar atualização.")
     }
 
+    private fun appendCacheBuster(rawUrl: String): String {
+        val sep = if (rawUrl.contains("?")) "&" else "?"
+        return "${rawUrl}${sep}_t=${System.currentTimeMillis()}"
+    }
+
+    private fun launchApkInstaller(apkFile: File, remoteBundleVer: String) {
+        val apkUri = FileProvider.getUriForFile(
+            this@MainActivity,
+            "${packageName}.fileprovider",
+            apkFile
+        )
+        emitUpdateStatus(
+            "apk_ready",
+            "Atualização pronta (build $remoteBundleVer)! Confirme 'Atualizar' na tela do Android.",
+            remoteBundleVer
+        )
+        runOnUiThread {
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { startActivity(installIntent) }.onFailure { err ->
+                emitUpdateStatus(
+                    "error",
+                    err.message ?: "Não foi possível abrir o instalador do Android."
+                )
+            }
+        }
+    }
+
     private fun performOtaOrApkUpdate(githubRepo: String, currentBundleVersion: String) {
+        val effectiveRepo = githubRepo.trim().ifBlank { getBundledGithubRepo() }
         val repoRegex = Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-        if (!repoRegex.matches(githubRepo.trim())) {
+        if (!repoRegex.matches(effectiveRepo)) {
             emitUpdateStatus("error", "Repositório GitHub não configurado para atualização automática.")
             return
         }
 
-        val cleanRepo = githubRepo.trim()
         emitUpdateStatus("checking", "Verificando atualizações no GitHub...")
 
         runCatching {
-            val apiUrl = "https://api.github.com/repos/$cleanRepo/releases/tags/latest-apk"
+            val apiUrl = appendCacheBuster(
+                "https://api.github.com/repos/$effectiveRepo/releases/tags/latest-apk"
+            )
             val conn = openFollowingRedirects(apiUrl, "application/vnd.github+json")
             val code = conn.responseCode
             if (code !in 200..299) {
                 conn.disconnect()
                 val msg = if (code == 404 || code == 401 || code == 403) {
-                    "Nenhuma atualização pública publicada ainda no GitHub ($cleanRepo). Verifique se o repositório está público e o workflow já concluiu."
+                    "Nenhuma atualização pública publicada ainda no GitHub ($effectiveRepo). Verifique se o repositório está público e o workflow já concluiu."
                 } else {
                     "Não foi possível consultar atualizações (código $code)."
                 }
@@ -455,7 +567,7 @@ class MainActivity : BridgeActivity() {
                 return
             }
 
-            val verConn = openFollowingRedirects(versionJsonUrl)
+            val verConn = openFollowingRedirects(appendCacheBuster(versionJsonUrl))
             if (verConn.responseCode !in 200..299) {
                 verConn.disconnect()
                 emitUpdateStatus("error", "Falha ao ler versão disponível.")
@@ -468,12 +580,22 @@ class MainActivity : BridgeActivity() {
             val remoteNativeVer = verObj.optInt("nativeVersion", NATIVE_VERSION)
 
             val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
-            val activeLocalVer = otaPrefs.getString(KEY_OTA_VERSION, null) ?: currentBundleVersion
+            val otaDir = otaPrefs.getString(KEY_OTA_DIR, null)
+            val otaActive = !otaDir.isNullOrBlank() && File(otaDir, "index.html").exists()
+            val savedOtaVer = if (otaActive) (otaPrefs.getString(KEY_OTA_VERSION, "") ?: "") else ""
+            val bundledVer = getBundledBuildVersion()
+            var activeLocalVer = bundledVer
+            if (compareVersions(currentBundleVersion, activeLocalVer) > 0) {
+                activeLocalVer = currentBundleVersion
+            }
+            if (savedOtaVer.isNotBlank() && compareVersions(savedOtaVer, activeLocalVer) > 0) {
+                activeLocalVer = savedOtaVer
+            }
 
             if (remoteNativeVer > NATIVE_VERSION && apkUrl.isNotBlank()) {
                 emitUpdateStatus("downloading", "Baixando nova versão completa do APK (build $remoteBundleVer)...")
                 val apkFile = File(cacheDir, "SegurancaFamiliar-update.apk")
-                val apkConn = openFollowingRedirects(apkUrl)
+                val apkConn = openFollowingRedirects(appendCacheBuster(apkUrl))
                 if (apkConn.responseCode !in 200..299) {
                     apkConn.disconnect()
                     emitUpdateStatus("error", "Falha ao baixar o arquivo APK atualizado.")
@@ -484,28 +606,39 @@ class MainActivity : BridgeActivity() {
                 }
                 apkConn.disconnect()
 
-                val apkUri = FileProvider.getUriForFile(
-                    this@MainActivity,
-                    "${packageName}.fileprovider",
-                    apkFile
-                )
-                emitUpdateStatus(
-                    "apk_ready",
-                    "APK baixado! Confirme a instalação na tela do Android. Se surgir aviso de conflito com uma versão anterior, desinstale o app antigo antes de instalar este.",
-                    remoteBundleVer
-                )
-                runOnUiThread {
-                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(apkUri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(installIntent)
+                if (!apkFile.exists() || apkFile.length() < 100_000L) {
+                    emitUpdateStatus("error", "Arquivo APK baixado está incompleto. Tente novamente.")
+                    return
                 }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                    pendingApkFilePath = apkFile.absolutePath
+                    pendingApkRemoteVer = remoteBundleVer
+                    emitUpdateStatus(
+                        "apk_ready",
+                        "Libere 'Permitir desta fonte' na tela de permissões do Android que acabou de abrir e volte ao aplicativo para instalar automaticamente.",
+                        remoteBundleVer
+                    )
+                    runOnUiThread {
+                        val permIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                            data = Uri.parse("package:$packageName")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        runCatching { startActivity(permIntent) }
+                    }
+                    return
+                }
+
+                launchApkInstaller(apkFile, remoteBundleVer)
                 return
             }
 
-            if (remoteBundleVer.isNotBlank() && remoteBundleVer == activeLocalVer) {
-                emitUpdateStatus("up_to_date", "Seu aplicativo já está na versão mais recente (build $activeLocalVer).", activeLocalVer)
+            if (remoteBundleVer.isNotBlank() && compareVersions(remoteBundleVer, activeLocalVer) <= 0) {
+                emitUpdateStatus(
+                    "up_to_date",
+                    "Seu aplicativo já está na versão mais recente publicada no GitHub (build $activeLocalVer).",
+                    activeLocalVer
+                )
                 return
             }
 
@@ -516,7 +649,7 @@ class MainActivity : BridgeActivity() {
 
             emitUpdateStatus("downloading", "Baixando atualização rápida (build $remoteBundleVer)...")
             val zipFile = File(cacheDir, "web-bundle-update.zip")
-            val zipConn = openFollowingRedirects(webBundleZipUrl)
+            val zipConn = openFollowingRedirects(appendCacheBuster(webBundleZipUrl))
             if (zipConn.responseCode !in 200..299) {
                 zipConn.disconnect()
                 emitUpdateStatus("error", "Falha ao baixar pacote de atualização.")
@@ -574,6 +707,7 @@ class MainActivity : BridgeActivity() {
             otaPrefs.edit()
                 .putString(KEY_OTA_DIR, targetDir.absolutePath)
                 .putString(KEY_OTA_VERSION, remoteBundleVer)
+                .putInt(KEY_OTA_NATIVE_VERSION, NATIVE_VERSION)
                 .apply()
 
             if (!previousPath.isNullOrBlank() && previousPath != targetDir.absolutePath) {
@@ -762,14 +896,75 @@ class MainActivity : BridgeActivity() {
         }
 
         @JavascriptInterface
+        fun canScheduleExactAlarms(): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return true
+            return am.canScheduleExactAlarms()
+        }
+
+        @JavascriptInterface
+        fun requestExactAlarmPermission() {
+            runOnUiThread {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    runCatching {
+                        startActivity(
+                            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun hasBackgroundLocationPermission(): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
+            return ContextCompat.checkSelfPermission(
+                this@MainActivity,
+                Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+
+        @JavascriptInterface
+        fun requestBackgroundLocationPermission() {
+            runOnUiThread {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED &&
+                        ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        requestBgLocation.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                        return@runOnUiThread
+                    }
+                }
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun getAppVersionInfo(): String {
             val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
             val otaVer = otaPrefs.getString(KEY_OTA_VERSION, "") ?: ""
             val otaDir = otaPrefs.getString(KEY_OTA_DIR, "") ?: ""
+            val otaActive = otaDir.isNotBlank() && File(otaDir, "index.html").exists()
             return JSONObject().apply {
                 put("nativeVersion", NATIVE_VERSION)
-                put("otaVersion", otaVer)
-                put("otaActive", otaDir.isNotBlank() && File(otaDir, "index.html").exists())
+                put("bundledVersion", getBundledBuildVersion())
+                put("otaVersion", if (otaActive) otaVer else "")
+                put("otaActive", otaActive)
+                put("githubRepo", getBundledGithubRepo())
             }.toString()
         }
 

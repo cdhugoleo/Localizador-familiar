@@ -27,9 +27,13 @@ import {
   type LocalMapUsageState,
 } from '../lib/mapUsage';
 import {
+  canNativeScheduleExactAlarms,
   getNativeAppVersionInfo,
+  hasNativeBackgroundLocationPermission,
   isNativeBatteryOptimizationIgnored,
   isRunningInsideNativeAndroidApk,
+  requestNativeBackgroundLocationPermission,
+  requestNativeExactAlarmPermission,
   requestNativeIgnoreBatteryOptimizations,
   subscribeNativeUpdateStatus,
   triggerNativeAppUpdate,
@@ -117,6 +121,12 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
   const [batteryOptIgnored, setBatteryOptIgnored] = useState<boolean>(() =>
     isNativeBatteryOptimizationIgnored()
   );
+  const [exactAlarmAllowed, setExactAlarmAllowed] = useState<boolean>(() =>
+    canNativeScheduleExactAlarms()
+  );
+  const [bgLocationGranted, setBgLocationGranted] = useState<boolean>(() =>
+    hasNativeBackgroundLocationPermission()
+  );
   const [updateStatus, setUpdateStatus] = useState<NativeUpdateStatus | null>(
     null
   );
@@ -130,11 +140,14 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
   useEffect(() => {
     if (!isNativeApk) return;
     setNativeVersionInfo(getNativeAppVersionInfo());
-    const refreshBattery = () =>
+    const refreshPermissions = () => {
       setBatteryOptIgnored(isNativeBatteryOptimizationIgnored());
-    refreshBattery();
-    window.addEventListener('focus', refreshBattery);
-    document.addEventListener('visibilitychange', refreshBattery);
+      setExactAlarmAllowed(canNativeScheduleExactAlarms());
+      setBgLocationGranted(hasNativeBackgroundLocationPermission());
+    };
+    refreshPermissions();
+    window.addEventListener('focus', refreshPermissions);
+    document.addEventListener('visibilitychange', refreshPermissions);
     const unsubUpdate = subscribeNativeUpdateStatus((status) => {
       setUpdateStatus(status);
       if (status.state === 'applied' || status.state === 'up_to_date') {
@@ -142,17 +155,21 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
       }
     });
     return () => {
-      window.removeEventListener('focus', refreshBattery);
-      document.removeEventListener('visibilitychange', refreshBattery);
+      window.removeEventListener('focus', refreshPermissions);
+      document.removeEventListener('visibilitychange', refreshPermissions);
       unsubUpdate();
     };
   }, [isNativeApk]);
 
-  const effectiveGithubRepo = configuredGithubRepo || customGithubRepo.trim();
+  const effectiveGithubRepo =
+    configuredGithubRepo ||
+    (nativeVersionInfo?.githubRepo ?? '').trim() ||
+    customGithubRepo.trim();
   const isUpdatingApp =
     updateStatus?.state === 'checking' || updateStatus?.state === 'downloading';
   const activeBundleDisplay =
     (nativeVersionInfo?.otaVersion && nativeVersionInfo.otaVersion.trim()) ||
+    (nativeVersionInfo?.bundledVersion && nativeVersionInfo.bundledVersion.trim()) ||
     currentBuildNumber;
 
   const handleCheckForAppUpdate = () => {
@@ -596,21 +613,46 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
           </p>
         )}
 
-        {isNativeApk && !batteryOptIgnored && (
-          <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-lg space-y-2">
-            <p className="text-[11px] text-amber-900 dark:text-amber-100 leading-relaxed">
-              A economia de bateria do Android pode atrasar alertas com a tela apagada ou app fechado. Libere a execução livre em segundo plano neste aparelho:
-            </p>
-            <button
-              type="button"
-              onClick={() => requestNativeIgnoreBatteryOptimizations()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors whitespace-nowrap"
-            >
-              <Settings className="w-3.5 h-3.5" />
-              Liberar em segundo plano
-            </button>
-          </div>
-        )}
+        {isNativeApk &&
+          (!batteryOptIgnored || !exactAlarmAllowed || !bgLocationGranted) && (
+            <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-lg space-y-2">
+              <p className="text-[11px] text-amber-900 dark:text-amber-100 leading-relaxed">
+                Para receber alertas urgentes de Socorro e Check-ins com a tela bloqueada ou app fechado sem atraso do sistema:
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {!batteryOptIgnored && (
+                  <button
+                    type="button"
+                    onClick={() => requestNativeIgnoreBatteryOptimizations()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Settings className="w-3.5 h-3.5" />
+                    Liberar bateria sem restrições
+                  </button>
+                )}
+                {!exactAlarmAllowed && (
+                  <button
+                    type="button"
+                    onClick={() => requestNativeExactAlarmPermission()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Bell className="w-3.5 h-3.5" />
+                    Permitir alarmes exatos
+                  </button>
+                )}
+                {!bgLocationGranted && (
+                  <button
+                    type="button"
+                    onClick={() => requestNativeBackgroundLocationPermission()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <LocateFixed className="w-3.5 h-3.5" />
+                    Localização o tempo todo
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
       </div>
 
       <PWAInstallButton variant="card" />
@@ -623,7 +665,7 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
                 Atualização do aplicativo
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Atualiza telas, mensagens de check-in e alertas direto pelo botão abaixo sem precisar reinstalar nos aparelhos da família
+                Verifica novas versões publicadas no GitHub e atualiza direto pelo aplicativo (web instantâneo ou APK na mesma instalação)
               </p>
             </div>
             <span className="px-2 py-0.5 text-[11px] font-mono font-semibold rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 whitespace-nowrap shrink-0">
@@ -632,11 +674,11 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
           </div>
 
           <p className="text-[11px] text-slate-600 dark:text-slate-300 font-mono">
-            Nativo Android v{nativeVersionInfo?.nativeVersion ?? 2}
-            {nativeVersionInfo?.otaActive ? ' · Atualização direta ativa' : ''}
+            Nativo Android v{nativeVersionInfo?.nativeVersion ?? 6}
+            {nativeVersionInfo?.otaActive ? ' · Pacote direto ativo' : ''}
           </p>
 
-          {!configuredGithubRepo && (
+          {!configuredGithubRepo && !(nativeVersionInfo?.githubRepo ?? '').trim() && (
             <div>
               <label
                 htmlFor="sf-github-repo-input"
