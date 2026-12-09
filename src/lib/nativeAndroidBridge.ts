@@ -12,6 +12,7 @@ export interface NativeBackgroundTrackingConfig {
   idToken: string;
   refreshToken?: string;
   intervalMs: number;
+  sharingEnabled?: boolean;
 }
 
 export interface NativeDistressPayload {
@@ -44,6 +45,8 @@ export interface SegurancaFamiliarAndroidInterface {
   startGoogleLogin?: () => void;
   hasNotificationPermission?: () => boolean;
   requestNativeNotificationPermission?: () => void;
+  isIgnoringBatteryOptimizations?: () => boolean;
+  requestIgnoreBatteryOptimizations?: () => void;
   showTestNativeNotification?: () => void;
   showFamilyNotification?: (payloadJson: string) => void;
   getAppVersionInfo?: () => string;
@@ -173,11 +176,19 @@ export function syncNativeBackgroundLocation(
   }
 }
 
-export function refreshNativeAndroidAuthToken(idToken: string): void {
+export function refreshNativeAndroidAuthToken(
+  idToken: string,
+  refreshToken?: string
+): void {
   const bridge = getBridge();
   if (!bridge || !idToken) return;
   try {
-    bridge.refreshAuthToken?.(idToken);
+    const info = getNativeAppVersionInfo();
+    if (refreshToken && info && info.nativeVersion >= 5) {
+      bridge.refreshAuthToken?.(JSON.stringify({ idToken, refreshToken }));
+    } else {
+      bridge.refreshAuthToken?.(idToken);
+    }
   } catch {
     // Ignore bridge errors
   }
@@ -263,6 +274,28 @@ export function requestNativeNotificationPermission(): void {
   if (!bridge) return;
   try {
     bridge.requestNativeNotificationPermission?.();
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
+export function isNativeBatteryOptimizationIgnored(): boolean {
+  const bridge = getBridge();
+  if (!bridge) return true;
+  try {
+    return bridge.isIgnoringBatteryOptimizations
+      ? Boolean(bridge.isIgnoringBatteryOptimizations())
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+export function requestNativeIgnoreBatteryOptimizations(): void {
+  const bridge = getBridge();
+  if (!bridge) return;
+  try {
+    bridge.requestIgnoreBatteryOptimizations?.();
   } catch {
     // Ignore bridge errors
   }

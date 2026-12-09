@@ -28,7 +28,9 @@ import {
 } from '../lib/mapUsage';
 import {
   getNativeAppVersionInfo,
+  isNativeBatteryOptimizationIgnored,
   isRunningInsideNativeAndroidApk,
+  requestNativeIgnoreBatteryOptimizations,
   subscribeNativeUpdateStatus,
   triggerNativeAppUpdate,
   type NativeAppVersionInfo,
@@ -112,6 +114,9 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
   });
   const [nativeVersionInfo, setNativeVersionInfo] =
     useState<NativeAppVersionInfo | null>(() => getNativeAppVersionInfo());
+  const [batteryOptIgnored, setBatteryOptIgnored] = useState<boolean>(() =>
+    isNativeBatteryOptimizationIgnored()
+  );
   const [updateStatus, setUpdateStatus] = useState<NativeUpdateStatus | null>(
     null
   );
@@ -125,12 +130,22 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
   useEffect(() => {
     if (!isNativeApk) return;
     setNativeVersionInfo(getNativeAppVersionInfo());
-    return subscribeNativeUpdateStatus((status) => {
+    const refreshBattery = () =>
+      setBatteryOptIgnored(isNativeBatteryOptimizationIgnored());
+    refreshBattery();
+    window.addEventListener('focus', refreshBattery);
+    document.addEventListener('visibilitychange', refreshBattery);
+    const unsubUpdate = subscribeNativeUpdateStatus((status) => {
       setUpdateStatus(status);
       if (status.state === 'applied' || status.state === 'up_to_date') {
         setNativeVersionInfo(getNativeAppVersionInfo());
       }
     });
+    return () => {
+      window.removeEventListener('focus', refreshBattery);
+      document.removeEventListener('visibilitychange', refreshBattery);
+      unsubUpdate();
+    };
   }, [isNativeApk]);
 
   const effectiveGithubRepo = configuredGithubRepo || customGithubRepo.trim();
@@ -579,6 +594,22 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
           <p className="text-[11px] text-teal-700 dark:text-teal-400 font-medium">
             {notifFeedback}
           </p>
+        )}
+
+        {isNativeApk && !batteryOptIgnored && (
+          <div className="p-3 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 rounded-lg space-y-2">
+            <p className="text-[11px] text-amber-900 dark:text-amber-100 leading-relaxed">
+              A economia de bateria do Android pode atrasar alertas com a tela apagada ou app fechado. Libere a execução livre em segundo plano neste aparelho:
+            </p>
+            <button
+              type="button"
+              onClick={() => requestNativeIgnoreBatteryOptimizations()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors whitespace-nowrap"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              Liberar em segundo plano
+            </button>
+          </div>
         )}
       </div>
 

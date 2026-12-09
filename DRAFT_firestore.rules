@@ -78,7 +78,7 @@ service cloud.firestore {
 
     function isValidFamilyCircle(data, circleId) {
       return data.keys().hasAll(['circleId', 'name', 'inviteCode', 'ownerId', 'memberUids', 'deviceIds', 'safeZoneIds', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['circleId', 'name', 'inviteCode', 'ownerId', 'memberUids', 'deviceIds', 'safeZoneIds', 'mapUsageDate', 'mapUsageCount', 'mapQuotaHitDate', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['circleId', 'name', 'inviteCode', 'ownerId', 'memberUids', 'deviceIds', 'safeZoneIds', 'mapUsageDate', 'mapUsageCount', 'mapQuotaHitDate', 'lastCheckInId', 'lastCheckInAt', 'createdAt', 'updatedAt'])
         && data.circleId == circleId
         && isValidId(data.circleId)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 60
@@ -90,6 +90,8 @@ service cloud.firestore {
         && (!('mapUsageDate' in data) || isValidDateKey(data.mapUsageDate))
         && (!('mapUsageCount' in data) || (data.mapUsageCount is number && data.mapUsageCount >= 0 && data.mapUsageCount <= 100000))
         && (!('mapQuotaHitDate' in data) || isValidDateKey(data.mapQuotaHitDate))
+        && (!('lastCheckInId' in data) || isValidId(data.lastCheckInId))
+        && (!('lastCheckInAt' in data) || data.lastCheckInAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -332,6 +334,14 @@ service cloud.firestore {
                 )
               )
             )
+          ) ||
+          // Action 7: Existing member signals latest check-in / SOS event for lightweight background sync
+          (
+            request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastCheckInId', 'lastCheckInAt', 'updatedAt'])
+            && 'lastCheckInId' in incoming()
+            && 'lastCheckInAt' in incoming()
+            && incoming().lastCheckInAt == request.time
           )
         );
       allow delete: if isSignedIn()

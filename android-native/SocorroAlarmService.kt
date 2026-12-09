@@ -1,7 +1,6 @@
 package com.segurancafamiliar.app
 
 import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
@@ -21,7 +20,7 @@ import androidx.core.app.NotificationCompat
 class SocorroAlarmService : Service() {
 
     companion object {
-        const val CHANNEL_ID = "sf_socorro_alarm_channel"
+        const val CHANNEL_ID = BackgroundAlertEngine.ALARM_CHANNEL_ID
         const val NOTIF_ID = 9110
         const val ACTION_STOP_ALARM = "com.segurancafamiliar.app.STOP_ALARM"
     }
@@ -37,6 +36,7 @@ class SocorroAlarmService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP_ALARM) {
             stopAlarmPlayback()
+            BackgroundAlertEngine.cancelDistressNotification(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -109,20 +109,7 @@ class SocorroAlarmService : Service() {
     }
 
     private fun ensureAlarmChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Alertas de Socorro",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Alarme sonoro contínuo para Pedido de Socorro da família."
-                enableVibration(true)
-                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-                setBypassDnd(true)
-            }
-            nm.createNotificationChannel(channel)
-        }
+        BackgroundAlertEngine.ensureAlarmChannel(this)
     }
 
     private fun buildAlarmNotification(

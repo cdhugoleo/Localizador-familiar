@@ -588,6 +588,54 @@ async function postFirestoreRestCommit(
   return first;
 }
 
+async function signalCircleLastCheckIn(
+  user: User,
+  circleId: string,
+  markerId: string
+): Promise<void> {
+  const cleanMarker = markerId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!cleanMarker) return;
+  const circlePath = `circles/${circleId}`;
+  try {
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      const res = await postFirestoreRestCommit(user, {
+        writes: [
+          {
+            update: {
+              name: getFirestoreDocName(circlePath),
+              fields: {
+                lastCheckInId: { stringValue: cleanMarker },
+              },
+            },
+            currentDocument: { exists: true },
+            updateMask: {
+              fieldPaths: ['lastCheckInId'],
+            },
+            updateTransforms: [
+              {
+                fieldPath: 'lastCheckInAt',
+                setToServerValue: 'REQUEST_TIME',
+              },
+              {
+                fieldPath: 'updatedAt',
+                setToServerValue: 'REQUEST_TIME',
+              },
+            ],
+          },
+        ],
+      });
+      if (res.ok) return;
+    }
+    await updateDoc(doc(db, 'circles', circleId), {
+      lastCheckInId: cleanMarker,
+      lastCheckInAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking background sync marker
+  }
+}
+
 export async function createFamilyCheckIn(params: {
   user: User;
   circle: FamilyCircle;
@@ -722,6 +770,7 @@ export async function createFamilyCheckIn(params: {
     }
   }
 
+  void signalCircleLastCheckIn(params.user, params.circle.circleId, checkInId);
   void dispatchCircleWebPush({
     user: params.user,
     circle: params.circle,
@@ -896,6 +945,11 @@ export async function acknowledgeDistressAlert(params: {
         ],
       });
       if (restRes.ok) {
+        void signalCircleLastCheckIn(
+          params.user,
+          params.circleId,
+          `ack_${params.checkInId}`
+        );
         return;
       }
       if (restRes.status === 400 || restRes.status === 403) {
@@ -923,6 +977,11 @@ export async function acknowledgeDistressAlert(params: {
         acknowledgedByName: cleanName,
         acknowledgedAt: serverTimestamp(),
       }
+    );
+    void signalCircleLastCheckIn(
+      params.user,
+      params.circleId,
+      `ack_${params.checkInId}`
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);

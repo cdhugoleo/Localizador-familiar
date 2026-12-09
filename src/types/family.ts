@@ -43,6 +43,8 @@ export interface FamilyCircle {
   mapUsageDate?: string;
   mapUsageCount?: number;
   mapQuotaHitDate?: string;
+  lastCheckInId?: string;
+  lastCheckInAt?: Timestamp;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 }

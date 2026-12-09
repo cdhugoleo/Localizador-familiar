@@ -51,7 +51,7 @@ class MainActivity : BridgeActivity() {
         private const val OTA_PREFS = "sf_ota_prefs"
         private const val KEY_OTA_DIR = "active_bundle_dir"
         private const val KEY_OTA_VERSION = "active_bundle_version"
-        private const val NATIVE_VERSION = 4
+        private const val NATIVE_VERSION = 5
         private const val BRAND_BLUE_HEX = "#1D4ED8"
         private const val TEST_CHANNEL_ID = "sf_test_notifications"
     }
@@ -67,17 +67,23 @@ class MainActivity : BridgeActivity() {
     private val requestRuntimePerms = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
+        ensureServiceRunningIfConfigured()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED
         ) {
             requestBgLocation.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        } else {
+            promptIgnoreBatteryOptimizationsIfNeeded()
         }
     }
 
     private val requestBgLocation = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { _ -> }
+    ) { _ ->
+        ensureServiceRunningIfConfigured()
+        promptIgnoreBatteryOptimizationsIfNeeded()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -585,6 +591,34 @@ class MainActivity : BridgeActivity() {
         }
     }
 
+    private fun ensureServiceRunningIfConfigured() {
+        if (!BackgroundAlertEngine.isTrackingEnabled(this)) return
+        val svcIntent = Intent(this, LocationForegroundService::class.java)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svcIntent)
+            } else {
+                startService(svcIntent)
+            }
+        }
+        BackgroundAlertEngine.scheduleNextAlarm(this, 25_000L)
+        BackgroundAlertEngine.ensureWorkManagerScheduled(this)
+    }
+
+    private fun promptIgnoreBatteryOptimizationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                runCatching {
+                    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(i)
+                }
+            }
+        }
+    }
+
     private fun ensureRequiredPermissions() {
         val needed = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
@@ -598,18 +632,8 @@ class MainActivity : BridgeActivity() {
         }
         if (needed.isNotEmpty()) {
             requestRuntimePerms.launch(needed.toTypedArray())
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                runCatching {
-                    val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                        data = Uri.parse("package:$packageName")
-                    }
-                    startActivity(i)
-                }
-            }
+        } else {
+            promptIgnoreBatteryOptimizationsIfNeeded()
         }
     }
 
@@ -690,34 +714,51 @@ class MainActivity : BridgeActivity() {
             val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
             val id = obj.optString("id").ifBlank { "sf_${System.currentTimeMillis()}" }
             val kind = obj.optString("kind")
-            if (kind == "attention") {
-                return
-            }
-            if (LocationForegroundService.markAndCheckEventNotified(this@MainActivity, id)) {
-                return
-            }
             val title = obj.optString("title").ifBlank { "Segurança Familiar" }
             val body = obj.optString("body")
-            LocationForegroundService.ensureCheckInChannel(this@MainActivity)
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val openIntent = PendingIntent.getActivity(
-                this@MainActivity,
-                id.hashCode(),
-                Intent(this@MainActivity, MainActivity::class.java).apply {
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            val notif = NotificationCompat.Builder(this@MainActivity, LocationForegroundService.CHECKIN_CHANNEL_ID)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setAutoCancel(true)
-                .setPriority(NotificationCompat.PRIORITY_HIGH)
-                .setContentIntent(openIntent)
-                .build()
-            nm.notify(5200 + (id.hashCode() and 0x0FFF), notif)
+            if (kind == "attention") {
+                if (BackgroundAlertEngine.markAndCheckEventNotified(this@MainActivity, "alarm_$id")) {
+                    return
+                }
+                BackgroundAlertEngine.postDistressNotification(
+                    this@MainActivity,
+                    id,
+                    title.removePrefix("URGENTE · Pedido de Socorro — ").ifBlank { "Familiar" },
+                    "Celular",
+                    body
+                )
+                return
+            }
+            if (BackgroundAlertEngine.markAndCheckEventNotified(this@MainActivity, id)) {
+                return
+            }
+            BackgroundAlertEngine.postFamilyNotification(this@MainActivity, id, title, body)
+        }
+
+        @JavascriptInterface
+        fun isIgnoringBatteryOptimizations(): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+            return pm.isIgnoringBatteryOptimizations(packageName)
+        }
+
+        @JavascriptInterface
+        fun requestIgnoreBatteryOptimizations() {
+            runOnUiThread {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val launched = runCatching {
+                        val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                        startActivity(i)
+                    }.isSuccess
+                    if (!launched) {
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                        }
+                    }
+                }
+            }
         }
 
         @JavascriptInterface
@@ -753,32 +794,40 @@ class MainActivity : BridgeActivity() {
                 .apply()
 
             val svcIntent = Intent(this@MainActivity, LocationForegroundService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svcIntent)
-            } else {
-                startService(svcIntent)
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svcIntent)
+                } else {
+                    startService(svcIntent)
+                }
             }
+            BackgroundAlertEngine.scheduleNextAlarm(this@MainActivity, 25_000L)
+            BackgroundAlertEngine.ensureWorkManagerScheduled(this@MainActivity)
         }
 
         @JavascriptInterface
         fun stopBackgroundLocation() {
+            BackgroundAlertEngine.cancelScheduledAlarm(this@MainActivity)
+            BackgroundAlertEngine.cancelWorkManager(this@MainActivity)
             val svcIntent = Intent(this@MainActivity, LocationForegroundService::class.java).apply {
                 action = LocationForegroundService.ACTION_STOP
             }
-            startService(svcIntent)
+            runCatching { startService(svcIntent) }
         }
 
         @JavascriptInterface
-        fun refreshAuthToken(idToken: String) {
-            if (idToken.isBlank()) return
-            val prefs = getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
-            val raw = prefs.getString(LocationForegroundService.KEY_CONFIG_JSON, null)
-            if (!raw.isNullOrBlank()) {
-                runCatching {
-                    val obj = JSONObject(raw)
-                    obj.put("idToken", idToken)
-                    prefs.edit().putString(LocationForegroundService.KEY_CONFIG_JSON, obj.toString()).apply()
-                }
+        fun refreshAuthToken(idTokenOrJson: String) {
+            if (idTokenOrJson.isBlank()) return
+            val trimmed = idTokenOrJson.trim()
+            if (trimmed.startsWith("{")) {
+                val parsed = runCatching { JSONObject(trimmed) }.getOrNull() ?: return
+                BackgroundAlertEngine.updateAuthTokens(
+                    this@MainActivity,
+                    parsed.optString("idToken"),
+                    parsed.optString("refreshToken")
+                )
+            } else {
+                BackgroundAlertEngine.updateAuthTokens(this@MainActivity, trimmed)
             }
         }
 
@@ -789,16 +838,31 @@ class MainActivity : BridgeActivity() {
                 .putLong(LocationForegroundService.KEY_LAST_BRIDGE_ALARM_MS, System.currentTimeMillis())
                 .apply()
             val obj = runCatching { JSONObject(payloadJson) }.getOrNull()
+            val checkInId = obj?.optString("checkInId") ?: ""
+            val memberName = obj?.optString("memberName") ?: "Familiar"
+            val deviceName = obj?.optString("deviceName") ?: "Celular"
+            val message = obj?.optString("message") ?: "Pedido de Socorro ativo!"
             val svcIntent = Intent(this@MainActivity, SocorroAlarmService::class.java).apply {
-                putExtra("checkInId", obj?.optString("checkInId") ?: "")
-                putExtra("memberName", obj?.optString("memberName") ?: "Familiar")
-                putExtra("deviceName", obj?.optString("deviceName") ?: "Celular")
-                putExtra("message", obj?.optString("message") ?: "Pedido de Socorro ativo!")
+                putExtra("checkInId", checkInId)
+                putExtra("memberName", memberName)
+                putExtra("deviceName", deviceName)
+                putExtra("message", message)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(svcIntent)
-            } else {
-                startService(svcIntent)
+            val started = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(svcIntent)
+                } else {
+                    startService(svcIntent)
+                }
+            }.isSuccess
+            if (!started) {
+                BackgroundAlertEngine.postDistressNotification(
+                    this@MainActivity,
+                    checkInId.ifBlank { "bridge_${System.currentTimeMillis()}" },
+                    memberName,
+                    deviceName,
+                    message
+                )
             }
         }
 
@@ -811,6 +875,7 @@ class MainActivity : BridgeActivity() {
             runCatching {
                 stopService(Intent(this@MainActivity, SocorroAlarmService::class.java))
             }
+            BackgroundAlertEngine.cancelDistressNotification(this@MainActivity)
             if (prefs.getBoolean(LocationForegroundService.KEY_ENABLED, false)) {
                 runCatching {
                     val stopFallbackIntent = Intent(this@MainActivity, LocationForegroundService::class.java).apply {
@@ -825,13 +890,16 @@ class MainActivity : BridgeActivity() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val prefs = context.getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(LocationForegroundService.KEY_ENABLED, false)) return
+        if (!BackgroundAlertEngine.isTrackingEnabled(context)) return
         val svcIntent = Intent(context, LocationForegroundService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(svcIntent)
-        } else {
-            context.startService(svcIntent)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(svcIntent)
+            } else {
+                context.startService(svcIntent)
+            }
         }
+        BackgroundAlertEngine.scheduleNextAlarm(context, 15_000L)
+        BackgroundAlertEngine.ensureWorkManagerScheduled(context)
     }
 }

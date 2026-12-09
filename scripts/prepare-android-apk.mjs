@@ -40,6 +40,9 @@ for (const ktFile of [
   'MainActivity.kt',
   'LocationForegroundService.kt',
   'SocorroAlarmService.kt',
+  'BackgroundAlertEngine.kt',
+  'AlertPollReceiver.kt',
+  'AlertCheckWorker.kt',
 ]) {
   fs.copyFileSync(
     path.join(root, 'android-native', ktFile),
@@ -98,7 +101,7 @@ if (!appGradle.includes('compileOptions')) {
 if (!appGradle.includes('play-services-location')) {
   appGradle = appGradle.replace(
     /dependencies\s*\{/,
-    `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation 'androidx.browser:browser:1.8.0'\n    implementation "androidx.core:core-ktx:$androidxCoreVersion"`
+    `dependencies {\n    implementation 'com.google.android.gms:play-services-location:21.3.0'\n    implementation 'androidx.browser:browser:1.8.0'\n    implementation 'androidx.work:work-runtime:2.9.1'\n    implementation "androidx.core:core-ktx:$androidxCoreVersion"`
   );
 }
 
@@ -130,6 +133,7 @@ const requiredPermissions = [
   'android.permission.ACCESS_BACKGROUND_LOCATION',
   'android.permission.FOREGROUND_SERVICE',
   'android.permission.FOREGROUND_SERVICE_LOCATION',
+  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
   'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.WAKE_LOCK',
@@ -174,13 +178,18 @@ if (!manifest.includes('LocationForegroundService')) {
             android:name=".LocationForegroundService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="location" />
+            android:foregroundServiceType="location|dataSync" />
 
         <service
             android:name=".SocorroAlarmService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <receiver
+            android:name=".AlertPollReceiver"
+            android:enabled="true"
+            android:exported="false" />
 
         <receiver
             android:name=".BootReceiver"

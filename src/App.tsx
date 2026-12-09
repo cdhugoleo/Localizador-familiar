@@ -74,6 +74,7 @@ import {
   refreshNativeAndroidAuthToken,
   startNativeApkGoogleLogin,
   startNativeDistressAlarm,
+  stopNativeDistressAlarm,
   subscribeNativeLocationUpdates,
   syncNativeBackgroundLocation,
 } from './lib/nativeAndroidBridge';
@@ -839,13 +840,7 @@ export default function App() {
   // Sync Firebase ID token and circle config with native Android APK Foreground Service
   useEffect(() => {
     const syncNativeService = async (activeUser: User | null) => {
-      if (
-        !activeUser ||
-        leavingCircle ||
-        !sharingEnabled ||
-        !circle?.circleId ||
-        !myDevice?.deviceId
-      ) {
+      if (!authReady || !activeUser || leavingCircle || !circle?.circleId) {
         syncNativeBackgroundLocation(false, null);
         return;
       }
@@ -853,16 +848,21 @@ export default function App() {
         const idToken = await activeUser.getIdToken();
         syncNativeBackgroundLocation(true, {
           circleId: circle.circleId,
-          deviceId: myDevice.deviceId,
+          deviceId: myDevice?.deviceId || activeUser.uid,
           uid: activeUser.uid,
-          memberName: myDevice.displayName || activeUser.displayName || 'Familiar',
-          deviceName: myDevice.deviceName || 'Celular',
+          memberName:
+            myDevice?.displayName ||
+            userProfile?.displayName ||
+            activeUser.displayName ||
+            'Familiar',
+          deviceName: myDevice?.deviceName || 'Celular',
           projectId: firebaseConfig.projectId,
           databaseId: firebaseConfig.firestoreDatabaseId,
           apiKey: firebaseConfig.apiKey,
           idToken,
           refreshToken: activeUser.refreshToken || '',
           intervalMs: 60_000,
+          sharingEnabled,
         });
       } catch {
         // Ignore token fetch errors while offline
@@ -870,6 +870,14 @@ export default function App() {
     };
 
     void syncNativeService(user);
+
+    const onReturnSync = () => {
+      if (document.visibilityState === 'visible') {
+        void syncNativeService(userRef.current);
+      }
+    };
+    document.addEventListener('visibilitychange', onReturnSync);
+    window.addEventListener('focus', onReturnSync);
 
     const unsubToken = onIdTokenChanged(auth, (tokenUser) => {
       if (!tokenUser) {
@@ -879,7 +887,10 @@ export default function App() {
       void tokenUser
         .getIdToken()
         .then((token) => {
-          refreshNativeAndroidAuthToken(token);
+          refreshNativeAndroidAuthToken(
+            token,
+            tokenUser.refreshToken || undefined
+          );
         })
         .catch(() => {});
     });
@@ -889,10 +900,13 @@ export default function App() {
     });
 
     return () => {
+      document.removeEventListener('visibilitychange', onReturnSync);
+      window.removeEventListener('focus', onReturnSync);
       unsubToken();
       unsubNativeLoc();
     };
   }, [
+    authReady,
     user,
     leavingCircle,
     sharingEnabled,
@@ -900,6 +914,7 @@ export default function App() {
     myDevice?.deviceId,
     myDevice?.displayName,
     myDevice?.deviceName,
+    userProfile?.displayName,
   ]);
 
   const activeAlerts = useMemo(() => {
@@ -964,6 +979,7 @@ export default function App() {
 
     document.title = defaultTitle;
     stopContinuousDistressSound();
+    stopNativeDistressAlarm();
     void clearDistressNotification();
     return () => {
       stopContinuousDistressSound();
@@ -1714,6 +1730,7 @@ export default function App() {
         )
       );
       stopContinuousDistressSound();
+      stopNativeDistressAlarm();
       void clearDistressNotification();
     } catch (err) {
       setDistressError(
