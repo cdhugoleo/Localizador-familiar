@@ -267,7 +267,11 @@ class LocationForegroundService : Service() {
             } else {
                 val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                     ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                mp.setDataSource(this, uri)
+                if (uri != null) {
+                    mp.setDataSource(this, uri)
+                } else {
+                    return@runCatching
+                }
             }
             mp.isLooping = true
             mp.prepare()

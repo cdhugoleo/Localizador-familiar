@@ -77,7 +77,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --stacktrace --console=plain
 
       - name: Preparar arquivo SegurancaFamiliar.apk
         run: cp android/app/build/outputs/apk/debug/app-debug.apk SegurancaFamiliar.apk

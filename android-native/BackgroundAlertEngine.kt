@@ -21,7 +21,7 @@ import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
-import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -304,7 +304,7 @@ object BackgroundAlertEngine {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
-        val req = PeriodicWorkRequestBuilder<AlertCheckWorker>(15, TimeUnit.MINUTES)
+        val req = PeriodicWorkRequest.Builder(AlertCheckWorker::class.java, 15, TimeUnit.MINUTES)
             .setConstraints(constraints)
             .build()
         runCatching {
@@ -577,8 +577,9 @@ object BackgroundAlertEngine {
                         circleRaw = retried.second
                     }
                 }
-                if (circleCode in 200..299 && !circleRaw.isNullOrBlank()) {
-                    val circleObj = runCatching { JSONObject(circleRaw) }.getOrNull()
+                val safeCircleRaw = circleRaw
+                if (circleCode in 200..299 && !safeCircleRaw.isNullOrBlank()) {
+                    val circleObj = runCatching { JSONObject(safeCircleRaw) }.getOrNull()
                     val remoteMarker = circleObj?.optJSONObject("fields")
                         ?.optJSONObject("lastCheckInId")
                         ?.optString("stringValue") ?: ""
