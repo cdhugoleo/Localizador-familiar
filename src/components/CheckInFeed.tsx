@@ -15,6 +15,7 @@ interface CheckInFeedProps {
   user: User;
   circle: FamilyCircle;
   myDevice: FamilyDevice | null;
+  extraMemberUids?: string[];
   checkIns: FamilyCheckIn[];
   onFocusCoords: (coords: LatLngLiteral) => void;
   onTriggerDistress: (customMessage?: string) => void | Promise<void>;
@@ -33,6 +34,7 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
   user,
   circle,
   myDevice,
+  extraMemberUids,
   checkIns,
   onFocusCoords,
   onTriggerDistress,
@@ -43,6 +45,7 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sentMsg, setSentMsg] = useState<string | null>(null);
 
   const sendEvent = async (type: CheckInType, text: string) => {
     if (!myDevice) {
@@ -52,6 +55,7 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
     const trimmed = text.trim();
     if (!trimmed) return;
     setErrorMsg(null);
+    setSentMsg(null);
     setSubmitting(true);
     try {
       await createFamilyCheckIn({
@@ -60,9 +64,12 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
         device: myDevice,
         type,
         message: trimmed,
+        extraMemberUids,
       });
       if (type === 'checkin') {
         setMessage('');
+        setSentMsg('Mensagem enviada para todos do círculo.');
+        window.setTimeout(() => setSentMsg(null), 4000);
       }
     } catch (err) {
       setErrorMsg(
@@ -156,6 +163,12 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
               ? 'Enviar Socorro com esta mensagem'
               : 'Enviar Pedido de Socorro agora'}
         </button>
+
+        {sentMsg && (
+          <p className="text-xs font-medium text-teal-700 dark:text-teal-400">
+            {sentMsg}
+          </p>
+        )}
 
         {errorMsg && (
           <p className="text-xs text-red-700 dark:text-red-300">{errorMsg}</p>

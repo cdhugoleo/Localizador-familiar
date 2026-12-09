@@ -386,19 +386,19 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
       : null;
 
   return (
-    <div className="relative w-full h-full bg-slate-100 dark:bg-slate-950">
+    <div className="relative w-full h-full bg-slate-100 dark:bg-slate-950 isolate overflow-hidden">
       <div
         ref={containerRef}
-        className={`w-full h-full z-0 ${mapPickingMode ? 'cursor-crosshair' : ''}`}
+        className={`w-full h-full relative isolate z-0 ${mapPickingMode ? 'cursor-crosshair' : ''}`}
       />
 
       {mapPickingMode && (
-        <div className="absolute top-14 sm:top-4 left-3 right-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-[400] px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-md text-center">
+        <div className="absolute top-14 sm:top-4 left-3 right-3 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-20 px-4 py-2 bg-slate-900 text-white text-xs font-medium rounded-lg shadow-md text-center">
           Toque em qualquer ponto do mapa para posicionar a Zona Segura
         </div>
       )}
 
-      <div className="absolute top-3 right-3 z-[400] flex flex-wrap items-center justify-end gap-1.5">
+      <div className="absolute top-3 right-3 z-20 flex flex-wrap items-center justify-end gap-1.5">
         <div className="flex items-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 shadow-sm">
           <button
             type="button"
@@ -458,7 +458,7 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
       </div>
 
       {routeTargetDevice && myDevice && (
-        <div className="absolute bottom-3 left-3 right-3 sm:left-4 sm:right-auto sm:w-80 z-[400] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-4 shadow-lg space-y-2.5">
+        <div className="absolute bottom-3 left-3 right-3 sm:left-4 sm:right-auto sm:w-80 z-20 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-4 shadow-lg space-y-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="text-xs font-medium text-blue-700 dark:text-blue-400">
@@ -499,7 +499,7 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
       )}
 
       {selectedDevice && !routeTargetDevice && (
-        <div className="absolute bottom-3 left-3 right-3 sm:left-4 sm:right-auto sm:w-80 z-[400] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-4 shadow-lg space-y-2.5">
+        <div className="absolute bottom-3 left-3 right-3 sm:left-4 sm:right-auto sm:w-80 z-20 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-4 shadow-lg space-y-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">

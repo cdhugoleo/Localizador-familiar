@@ -592,7 +592,7 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
                 Atualização do aplicativo
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Baixe melhorias direto pelo celular sem precisar desinstalar nos aparelhos da família
+                Atualiza telas, mensagens de check-in e alertas direto pelo botão abaixo sem precisar reinstalar nos aparelhos da família
               </p>
             </div>
             <span className="px-2 py-0.5 text-[11px] font-mono font-semibold rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 whitespace-nowrap shrink-0">

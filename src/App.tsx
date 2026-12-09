@@ -14,10 +14,12 @@ import firebaseConfig from '../firebase-applet-config.json';
 import {
   collection,
   doc,
+  getDocs,
   limit,
   onSnapshot,
   query,
   serverTimestamp,
+  Timestamp,
   updateDoc,
   where,
 } from 'firebase/firestore';
@@ -85,6 +87,7 @@ import {
 } from './lib/firebase';
 import {
   calculateDistanceMeters,
+  DEFAULT_BRAZIL_CENTER,
   formatCoords,
   formatRelativeTime,
   type GeoFixResult,
@@ -119,7 +122,32 @@ type SidebarTab = 'devices' | 'zones' | 'history' | 'privacy';
 
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
 const ALERT_WINDOW_MS = 15 * 60 * 1000;
+const CHECKIN_LIVE_WINDOW_MS = 30 * 60 * 1000;
+const CHECKIN_RESUME_WINDOW_MS = 10 * 60 * 1000;
+const CHECKIN_FIRST_BOOT_WINDOW_MS = 90 * 1000;
 const CHECKIN_NOTIFY_WINDOW_MS = 5 * 60 * 1000;
+
+function loadPersistedSeenEvents(storageKey: string): string[] | null {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedSeenEvents(storageKey: string, ids: Set<string>): void {
+  try {
+    const recent = Array.from(ids).slice(-160);
+    window.localStorage.setItem(storageKey, JSON.stringify(recent));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export default function App() {
   const [quotaExceeded, setQuotaExceeded] = useState(() =>
@@ -226,11 +254,24 @@ export default function App() {
   const safeZonesRef = useRef<SafeZone[]>([]);
   const userRef = useRef<User | null>(null);
   const sharingEnabledRef = useRef(true);
+  const [unreadHistoryCount, setUnreadHistoryCount] = useState(0);
   const respondedLocationReqIdsRef = useRef<Set<string>>(new Set());
   const seenEventIdsRef = useRef<Set<string>>(new Set());
   const eventsInitializedRef = useRef(false);
+  const lastResumeSyncRef = useRef(0);
+  const activeTabRef = useRef<SidebarTab>('devices');
+  const mobileDrawerOpenRef = useRef(true);
   const checkInNoticeTimerRef = useRef<number | null>(null);
   const locationReqTimerRef = useRef<number | null>(null);
+
+  activeTabRef.current = activeTab;
+  mobileDrawerOpenRef.current = mobileDrawerOpen;
+
+  useEffect(() => {
+    if (activeTab === 'history' && mobileDrawerOpen) {
+      setUnreadHistoryCount(0);
+    }
+  }, [activeTab, mobileDrawerOpen]);
 
   useEffect(() => {
     return initAudioUnlockListener();
@@ -456,116 +497,89 @@ export default function App() {
     };
   }, [authReady, user, circle?.circleId, safeZoneIdsKey]);
 
-  // Subscribe to check-ins using secure list query (Pillar 8)
+  // Subscribe to check-ins using secure list query (Pillar 8) + resume catch-up
   useEffect(() => {
     seenEventIdsRef.current = new Set();
     eventsInitializedRef.current = false;
+    setUnreadHistoryCount(0);
     if (!authReady || !user || !circle) {
       setCheckIns([]);
       setLatestCheckInNotice(null);
       return;
     }
+
+    const storageKey = `sf_seen_events_${circle.circleId}_${user.uid}`;
     const path = `circles/${circle.circleId}/checkIns`;
     const q = query(
       collection(db, 'circles', circle.circleId, 'checkIns'),
       where('circleMemberUids', 'array-contains', user.uid),
       limit(500)
     );
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const list = snapshot.docs.map((d) => d.data() as FamilyCheckIn);
-        list.sort((a, b) => {
-          const tA = a.createdAt?.toMillis?.() ?? Date.now();
-          const tB = b.createdAt?.toMillis?.() ?? Date.now();
-          return tB - tA;
-        });
-        setCheckIns(list);
 
-        if (!eventsInitializedRef.current) {
-          list.forEach((item) => seenEventIdsRef.current.add(item.checkInId));
-          eventsInitializedRef.current = true;
-          const initNow = Date.now();
-          const myId = myDeviceRef.current?.deviceId || user.uid;
-          const pendingReq = list.find(
-            (item) =>
-              item.authorUid !== user.uid &&
-              item.type === 'location_request' &&
-              !item.acknowledgedAt &&
-              (!item.targetDeviceId || item.targetDeviceId === myId) &&
-              (!item.createdAt?.toMillis ||
-                initNow - item.createdAt.toMillis() < CHECKIN_NOTIFY_WINDOW_MS)
-          );
-          if (
-            pendingReq &&
-            sharingEnabledRef.current &&
-            !respondedLocationReqIdsRef.current.has(pendingReq.checkInId)
-          ) {
-            void respondToLocationRequest(
-              pendingReq.checkInId,
-              pendingReq.targetDeviceId,
-              false
-            );
-          }
-          return;
+    const handleCheckInDocs = (list: FamilyCheckIn[]) => {
+      list.sort((a, b) => {
+        const tA = a.createdAt?.toMillis?.() ?? Date.now();
+        const tB = b.createdAt?.toMillis?.() ?? Date.now();
+        return tB - tA;
+      });
+      setCheckIns(list);
+
+      const now = Date.now();
+      const myId = myDeviceRef.current?.deviceId || user.uid;
+
+      if (!eventsInitializedRef.current) {
+        const persistedIds = loadPersistedSeenEvents(storageKey);
+        const hadPersistedStore = persistedIds !== null;
+        if (persistedIds) {
+          persistedIds.forEach((id) => seenEventIdsRef.current.add(id));
         }
 
-        const incoming = list.filter(
+        const unseenOnBoot = list.filter(
           (item) => !seenEventIdsRef.current.has(item.checkInId)
         );
-        incoming.forEach((item) => seenEventIdsRef.current.add(item.checkInId));
+        list.forEach((item) => seenEventIdsRef.current.add(item.checkInId));
+        savePersistedSeenEvents(storageKey, seenEventIdsRef.current);
+        eventsInitializedRef.current = true;
 
-        const fromOthers = incoming.filter(
-          (item) => item.authorUid !== user.uid
-        );
-        if (fromOthers.length === 0) return;
-
-        const now = Date.now();
-        const urgentIncoming = fromOthers.filter(
+        const pendingReq = list.find(
           (item) =>
-            item.type === 'attention' &&
-            !item.acknowledgedAt &&
-            (!item.createdAt?.toMillis ||
-              now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
-        );
-
-        const checkInIncoming = fromOthers.filter(
-          (item) =>
-            (item.type === 'checkin' || item.type === 'zone_entry') &&
-            (!item.createdAt?.toMillis ||
-              now - item.createdAt.toMillis() < CHECKIN_NOTIFY_WINDOW_MS)
-        );
-
-        const myId = myDeviceRef.current?.deviceId || user.uid;
-        const locationReqIncoming = fromOthers.filter(
-          (item) =>
+            item.authorUid !== user.uid &&
             item.type === 'location_request' &&
             !item.acknowledgedAt &&
             (!item.targetDeviceId || item.targetDeviceId === myId) &&
             (!item.createdAt?.toMillis ||
               now - item.createdAt.toMillis() < CHECKIN_NOTIFY_WINDOW_MS)
         );
-
-        if (urgentIncoming.length > 0) {
-          const latest = urgentIncoming[0];
-          setFocusTarget({ lat: latest.lat, lng: latest.lng });
-          setSelectedDeviceId(latest.deviceId);
-          setMobileDrawerOpen(false);
-          try {
-            window.focus();
-          } catch {
-            // Ignore window focus restrictions
-          }
-          void showUrgentDistressNotification(latest, () => {
-            setFocusTarget({ lat: latest.lat, lng: latest.lng });
-            setSelectedDeviceId(latest.deviceId);
-            setMobileDrawerOpen(false);
-          });
+        if (
+          pendingReq &&
+          sharingEnabledRef.current &&
+          !respondedLocationReqIdsRef.current.has(pendingReq.checkInId)
+        ) {
+          void respondToLocationRequest(
+            pendingReq.checkInId,
+            pendingReq.targetDeviceId,
+            false
+          );
         }
 
-        if (checkInIncoming.length > 0) {
-          const latestCheckIn = checkInIncoming[0];
+        const bootWindowMs = hadPersistedStore
+          ? CHECKIN_RESUME_WINDOW_MS
+          : CHECKIN_FIRST_BOOT_WINDOW_MS;
+        const recentCheckIns = unseenOnBoot.filter(
+          (item) =>
+            item.authorUid !== user.uid &&
+            (item.type === 'checkin' || item.type === 'zone_entry') &&
+            (!item.createdAt?.toMillis ||
+              now - item.createdAt.toMillis() < bootWindowMs)
+        );
+        if (recentCheckIns.length > 0) {
+          const latestCheckIn = recentCheckIns[0];
           setLatestCheckInNotice(latestCheckIn);
+          if (
+            !(activeTabRef.current === 'history' && mobileDrawerOpenRef.current)
+          ) {
+            setUnreadHistoryCount((c) => c + recentCheckIns.length);
+          }
           if (checkInNoticeTimerRef.current !== null) {
             window.clearTimeout(checkInNoticeTimerRef.current);
           }
@@ -574,70 +588,181 @@ export default function App() {
               setLatestCheckInNotice(null);
               checkInNoticeTimerRef.current = null;
             },
-            getNotificationPermission() === 'granted' ? 6500 : 11000
+            getNotificationPermission() === 'granted' ? 8000 : 12000
           );
-
-          const hasOtherActiveUrgent = list.some(
-            (item) =>
-              item.authorUid !== user.uid &&
-              item.type === 'attention' &&
-              !item.acknowledgedAt &&
-              (!item.createdAt?.toMillis ||
-                now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
-          );
-          if (!hasOtherActiveUrgent) {
-            playCheckInChime();
-          }
+          playCheckInChime();
           void showCheckInNotification(latestCheckIn, () => {
             setFocusTarget({ lat: latestCheckIn.lat, lng: latestCheckIn.lng });
             setSelectedDeviceId(latestCheckIn.deviceId);
+            setMapOpened(true);
             setMobileDrawerOpen(false);
           });
         }
+        return;
+      }
 
-        if (locationReqIncoming.length > 0) {
-          const latestReq = locationReqIncoming[0];
-          const hasOtherActiveUrgent = list.some(
-            (item) =>
-              item.authorUid !== user.uid &&
-              item.type === 'attention' &&
-              !item.acknowledgedAt &&
-              (!item.createdAt?.toMillis ||
-                now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
-          );
-          if (!hasOtherActiveUrgent) {
-            playCheckInChime();
-          }
-          void showLocationRequestNotification(latestReq, () => {
-            void respondToLocationRequest(
-              latestReq.checkInId,
-              latestReq.targetDeviceId,
-              true
-            );
-          });
-          if (
-            sharingEnabledRef.current &&
-            !respondedLocationReqIdsRef.current.has(latestReq.checkInId)
-          ) {
-            void respondToLocationRequest(
-              latestReq.checkInId,
-              latestReq.targetDeviceId,
-              false
-            );
-            showLocationReqNotice(
-              `${latestReq.memberName} solicitou sua posição — GPS atualizado agora.`
-            );
-          } else if (!sharingEnabledRef.current) {
-            showLocationReqNotice(
-              `${latestReq.memberName} solicitou sua posição agora (compartilhamento pausado).`
-            );
-          }
+      const incoming = list.filter(
+        (item) => !seenEventIdsRef.current.has(item.checkInId)
+      );
+      if (incoming.length === 0) return;
+      incoming.forEach((item) => seenEventIdsRef.current.add(item.checkInId));
+      savePersistedSeenEvents(storageKey, seenEventIdsRef.current);
+
+      const fromOthers = incoming.filter((item) => item.authorUid !== user.uid);
+      if (fromOthers.length === 0) return;
+
+      const urgentIncoming = fromOthers.filter(
+        (item) =>
+          item.type === 'attention' &&
+          !item.acknowledgedAt &&
+          (!item.createdAt?.toMillis ||
+            now - item.createdAt.toMillis() < CHECKIN_LIVE_WINDOW_MS)
+      );
+
+      const checkInIncoming = fromOthers.filter(
+        (item) =>
+          (item.type === 'checkin' || item.type === 'zone_entry') &&
+          (!item.createdAt?.toMillis ||
+            now - item.createdAt.toMillis() < CHECKIN_LIVE_WINDOW_MS)
+      );
+
+      const locationReqIncoming = fromOthers.filter(
+        (item) =>
+          item.type === 'location_request' &&
+          !item.acknowledgedAt &&
+          (!item.targetDeviceId || item.targetDeviceId === myId) &&
+          (!item.createdAt?.toMillis ||
+            now - item.createdAt.toMillis() < CHECKIN_LIVE_WINDOW_MS)
+      );
+
+      if (urgentIncoming.length > 0) {
+        const latest = urgentIncoming[0];
+        setFocusTarget({ lat: latest.lat, lng: latest.lng });
+        setSelectedDeviceId(latest.deviceId);
+        setMobileDrawerOpen(false);
+        try {
+          window.focus();
+        } catch {
+          // Ignore window focus restrictions
         }
+        void showUrgentDistressNotification(latest, () => {
+          setFocusTarget({ lat: latest.lat, lng: latest.lng });
+          setSelectedDeviceId(latest.deviceId);
+          setMobileDrawerOpen(false);
+        });
+      }
+
+      if (checkInIncoming.length > 0) {
+        const latestCheckIn = checkInIncoming[0];
+        setLatestCheckInNotice(latestCheckIn);
+        if (
+          !(activeTabRef.current === 'history' && mobileDrawerOpenRef.current)
+        ) {
+          setUnreadHistoryCount((c) => c + checkInIncoming.length);
+        }
+        if (checkInNoticeTimerRef.current !== null) {
+          window.clearTimeout(checkInNoticeTimerRef.current);
+        }
+        checkInNoticeTimerRef.current = window.setTimeout(
+          () => {
+            setLatestCheckInNotice(null);
+            checkInNoticeTimerRef.current = null;
+          },
+          getNotificationPermission() === 'granted' ? 8000 : 12000
+        );
+
+        const hasOtherActiveUrgent = list.some(
+          (item) =>
+            item.authorUid !== user.uid &&
+            item.type === 'attention' &&
+            !item.acknowledgedAt &&
+            (!item.createdAt?.toMillis ||
+              now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
+        );
+        if (!hasOtherActiveUrgent) {
+          playCheckInChime();
+        }
+        void showCheckInNotification(latestCheckIn, () => {
+          setFocusTarget({ lat: latestCheckIn.lat, lng: latestCheckIn.lng });
+          setSelectedDeviceId(latestCheckIn.deviceId);
+          setMobileDrawerOpen(false);
+        });
+      }
+
+      if (locationReqIncoming.length > 0) {
+        const latestReq = locationReqIncoming[0];
+        const hasOtherActiveUrgent = list.some(
+          (item) =>
+            item.authorUid !== user.uid &&
+            item.type === 'attention' &&
+            !item.acknowledgedAt &&
+            (!item.createdAt?.toMillis ||
+              now - item.createdAt.toMillis() < ALERT_WINDOW_MS)
+        );
+        if (!hasOtherActiveUrgent) {
+          playCheckInChime();
+        }
+        void showLocationRequestNotification(latestReq, () => {
+          void respondToLocationRequest(
+            latestReq.checkInId,
+            latestReq.targetDeviceId,
+            true
+          );
+        });
+        if (
+          sharingEnabledRef.current &&
+          !respondedLocationReqIdsRef.current.has(latestReq.checkInId)
+        ) {
+          void respondToLocationRequest(
+            latestReq.checkInId,
+            latestReq.targetDeviceId,
+            false
+          );
+          showLocationReqNotice(
+            `${latestReq.memberName} solicitou sua posição — GPS atualizado agora.`
+          );
+        } else if (!sharingEnabledRef.current) {
+          showLocationReqNotice(
+            `${latestReq.memberName} solicitou sua posição agora (compartilhamento pausado).`
+          );
+        }
+      }
+    };
+
+    const unsubSnapshot = onSnapshot(
+      q,
+      (snapshot) => {
+        handleCheckInDocs(
+          snapshot.docs.map((d) => d.data() as FamilyCheckIn)
+        );
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, path);
       }
     );
+
+    const catchUpOnResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastResumeSyncRef.current < 15_000) return;
+      lastResumeSyncRef.current = now;
+      void getDocs(q)
+        .then((snap) => {
+          handleCheckInDocs(snap.docs.map((d) => d.data() as FamilyCheckIn));
+        })
+        .catch(() => {});
+    };
+
+    document.addEventListener('visibilitychange', catchUpOnResume);
+    window.addEventListener('focus', catchUpOnResume);
+    window.addEventListener('online', catchUpOnResume);
+
+    return () => {
+      unsubSnapshot();
+      document.removeEventListener('visibilitychange', catchUpOnResume);
+      window.removeEventListener('focus', catchUpOnResume);
+      window.removeEventListener('online', catchUpOnResume);
+    };
   }, [authReady, user, circle?.circleId]);
 
   const devices = useMemo(() => Object.values(devicesMap), [devicesMap]);
@@ -646,6 +771,69 @@ export default function App() {
   const myDevice = useMemo(
     () => (user ? devicesMap[user.uid] ?? null : null),
     [devicesMap, user]
+  );
+
+  const effectiveMyDevice = useMemo<FamilyDevice | null>(() => {
+    if (!user || !circle) return null;
+    const watchCoords =
+      latestWatchFixRef.current &&
+      Date.now() - latestWatchFixRef.current.at < 120_000
+        ? latestWatchFixRef.current.coords
+        : null;
+    const liveCoords = watchCoords ?? currentCoords;
+    if (myDevice) {
+      if (
+        liveCoords &&
+        Number.isFinite(liveCoords.lat) &&
+        Number.isFinite(liveCoords.lng)
+      ) {
+        return { ...myDevice, lat: liveCoords.lat, lng: liveCoords.lng };
+      }
+      return myDevice;
+    }
+    const nowTs = Timestamp.now();
+    return {
+      deviceId: user.uid,
+      circleId: circle.circleId,
+      ownerUid: user.uid,
+      joinedWithCode: circle.inviteCode,
+      displayName:
+        userProfile?.displayName || user.displayName || 'Familiar',
+      roleLabel: 'Membro',
+      deviceName: 'Celular',
+      avatarColor: '#1D4ED8',
+      isSimulated: false,
+      sharingEnabled,
+      lat: liveCoords?.lat ?? DEFAULT_BRAZIL_CENTER.lat,
+      lng: liveCoords?.lng ?? DEFAULT_BRAZIL_CENTER.lng,
+      accuracy: 50,
+      batteryLevel: 85,
+      isCharging: false,
+      speedKmh: 0,
+      movementState: 'stationary',
+      addressLabel: 'Localização atual',
+      createdAt: nowTs,
+      updatedAt: nowTs,
+    };
+  }, [
+    user,
+    circle,
+    myDevice,
+    currentCoords,
+    userProfile?.displayName,
+    sharingEnabled,
+  ]);
+
+  const circleMemberExtraUids = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          devices
+            .filter((d) => !d.isSimulated && d.ownerUid)
+            .map((d) => d.ownerUid)
+        )
+      ),
+    [devices]
   );
 
   // Sync Firebase ID token and circle config with native Android APK Foreground Service
@@ -1457,19 +1645,33 @@ export default function App() {
       await handleToggleSharing(true);
       return;
     }
-    if (!user || !circle || !myDevice) return;
+    if (!user || !circle || !effectiveMyDevice) {
+      setDistressError('Seu aparelho ainda está conectando ao círculo.');
+      return;
+    }
     setQuickCheckInBusy(true);
     setDistressError(null);
     try {
       await createFamilyCheckIn({
         user,
         circle,
-        device: myDevice,
+        device: effectiveMyDevice,
         type: 'checkin',
         message: 'Check-in rápido: tudo bem por aqui.',
+        extraMemberUids: circleMemberExtraUids,
       });
       setActiveTab('history');
       setMobileDrawerOpen(true);
+      setDistressSentBanner(
+        recipientCount > 0
+          ? `Check-in enviado para ${recipientCount} ${
+              recipientCount === 1 ? 'outro celular' : 'outros celulares'
+            } do círculo.`
+          : 'Check-in enviado para o círculo familiar.'
+      );
+      window.setTimeout(() => {
+        setDistressSentBanner(null);
+      }, 4500);
     } catch (err) {
       setDistressError(
         err instanceof Error
@@ -1500,7 +1702,7 @@ export default function App() {
     setAcknowledging(true);
     try {
       const responderName =
-        myDevice?.displayName || user.displayName || 'Familiar';
+        effectiveMyDevice?.displayName || user.displayName || 'Familiar';
       await Promise.all(
         activeAlerts.map((alert) =>
           acknowledgeDistressAlert({
@@ -1526,7 +1728,7 @@ export default function App() {
 
   const handleTriggerDistressNow = async (customMessage?: string) => {
     if (distressSending) return;
-    if (!user || !circle || !myDevice) {
+    if (!user || !circle || !effectiveMyDevice) {
       setDistressError('Seu aparelho ainda não está conectado ao círculo.');
       return;
     }
@@ -1534,17 +1736,21 @@ export default function App() {
     setDistressSending(true);
     try {
       const hasFallbackCoords = Boolean(
-        currentCoords || latestWatchFixRef.current || myDevice.lat || myDevice.lng
+        currentCoords ||
+          latestWatchFixRef.current ||
+          effectiveMyDevice.lat ||
+          effectiveMyDevice.lng
       );
       const fixPromise = acquireSharedGeoFix(true);
-      const fix = hasFallbackCoords
-        ? await Promise.race([
-            fixPromise,
-            new Promise<null>((resolve) =>
-              window.setTimeout(() => resolve(null), 2200)
-            ),
-          ])
-        : await fixPromise;
+      const fix = await Promise.race([
+        fixPromise,
+        new Promise<null>((resolve) =>
+          window.setTimeout(
+            () => resolve(null),
+            hasFallbackCoords ? 2200 : 3500
+          )
+        ),
+      ]);
 
       const recentWatch =
         latestWatchFixRef.current &&
@@ -1555,35 +1761,40 @@ export default function App() {
       const coords = fix?.coords ??
         recentWatch?.coords ??
         currentCoords ?? {
-          lat: myDevice.lat,
-          lng: myDevice.lng,
+          lat: effectiveMyDevice.lat,
+          lng: effectiveMyDevice.lng,
         };
       if (fix) {
         setCurrentCoords(fix.coords);
       }
 
       const updatedDevice: FamilyDevice = {
-        ...myDevice,
-        lat: coords.lat,
-        lng: coords.lng,
-        accuracy: fix?.accuracy ?? recentWatch?.accuracy ?? myDevice.accuracy,
-        sharingEnabled: true,
-      };
-
-      void updateDeviceTelemetry({
-        circleId: circle.circleId,
-        deviceId: myDevice.deviceId,
+        ...effectiveMyDevice,
         lat: coords.lat,
         lng: coords.lng,
         accuracy:
-          fix?.accuracy ?? recentWatch?.accuracy ?? (myDevice.accuracy || 20),
-        batteryLevel: myDevice.batteryLevel,
-        isCharging: myDevice.isCharging,
-        speedKmh: fix?.speedKmh ?? recentWatch?.speedKmh ?? 0,
-        movementState: 'stationary',
-        addressLabel: 'Pedido de socorro enviado (GPS / Wi-Fi / Rede móvel)',
+          fix?.accuracy ?? recentWatch?.accuracy ?? effectiveMyDevice.accuracy,
         sharingEnabled: true,
-      }).catch(() => {});
+      };
+
+      if (myDevice) {
+        void updateDeviceTelemetry({
+          circleId: circle.circleId,
+          deviceId: myDevice.deviceId,
+          lat: coords.lat,
+          lng: coords.lng,
+          accuracy:
+            fix?.accuracy ??
+            recentWatch?.accuracy ??
+            (myDevice.accuracy || 20),
+          batteryLevel: myDevice.batteryLevel,
+          isCharging: myDevice.isCharging,
+          speedKmh: fix?.speedKmh ?? recentWatch?.speedKmh ?? 0,
+          movementState: 'stationary',
+          addressLabel: 'Pedido de socorro enviado (GPS / Wi-Fi / Rede móvel)',
+          sharingEnabled: true,
+        }).catch(() => {});
+      }
       setSharingEnabled(true);
 
       const cleanCustom = customMessage?.trim();
@@ -1597,6 +1808,7 @@ export default function App() {
         device: updatedDevice,
         type: 'attention',
         message: distressMessage,
+        extraMemberUids: circleMemberExtraUids,
       });
 
       setDistressSentBanner(
@@ -1621,19 +1833,20 @@ export default function App() {
   };
 
   const handleRequestLocationNow = async (targetDevice?: FamilyDevice) => {
-    if (!user || !circle || !myDevice || requestingLocTargetId) return;
+    if (!user || !circle || !effectiveMyDevice || requestingLocTargetId) return;
     const targetKey = targetDevice ? targetDevice.deviceId : '__all__';
     setRequestingLocTargetId(targetKey);
     try {
       await createFamilyCheckIn({
         user,
         circle,
-        device: myDevice,
+        device: effectiveMyDevice,
         type: 'location_request',
         targetDeviceId: targetDevice?.deviceId,
         message: targetDevice
           ? `Solicitou a posição atual de ${targetDevice.displayName}`
           : 'Solicitou a posição atual de todos do círculo',
+        extraMemberUids: circleMemberExtraUids,
       });
       showLocationReqNotice(
         targetDevice
@@ -1747,13 +1960,19 @@ export default function App() {
                 setActiveTab('history');
                 setMobileDrawerOpen(true);
               }}
-              className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+              className={`py-1 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
                 activeTab === 'history'
                   ? 'text-blue-700 dark:text-blue-400 underline underline-offset-8 decoration-2'
                   : 'hover:text-slate-900 dark:hover:text-white'
               }`}
             >
-              Histórico
+              <span>Histórico</span>
+              {unreadHistoryCount > 0 && (
+                <span
+                  aria-label="Novas mensagens de check-in"
+                  className="w-2 h-2 rounded-full bg-blue-600"
+                />
+              )}
             </button>
             <button
               type="button"
@@ -2116,7 +2335,7 @@ export default function App() {
           <aside
             className={`${
               mobileDrawerOpen
-                ? 'absolute inset-y-0 left-0 z-20 flex w-full sm:w-[340px]'
+                ? 'absolute inset-y-0 left-0 z-30 flex w-full md:w-[340px]'
                 : 'hidden'
             } lg:static lg:flex flex-col lg:w-[340px] bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0 h-full`}
           >
@@ -2202,7 +2421,8 @@ export default function App() {
                 <CheckInFeed
                   user={user}
                   circle={circle}
-                  myDevice={myDevice}
+                  myDevice={effectiveMyDevice}
+                  extraMemberUids={circleMemberExtraUids}
                   checkIns={checkIns}
                   onFocusCoords={(coords) => {
                     setFocusTarget(coords);
@@ -2248,7 +2468,7 @@ export default function App() {
             </div>
           </aside>
 
-          <main className="flex-1 min-w-0 h-full relative">
+          <main className="flex-1 min-w-0 h-full relative isolate z-0">
             {!mapOpened ? (
               <MapStandbyView
                 circle={circle}
@@ -2491,13 +2711,21 @@ export default function App() {
                 setActiveTab('history');
                 setMobileDrawerOpen(true);
               }}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+              className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
                 mobileDrawerOpen && activeTab === 'history'
                   ? 'text-blue-700 dark:text-blue-400'
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              <Clock className="w-4 h-4" />
+              <div className="relative">
+                <Clock className="w-4 h-4" />
+                {unreadHistoryCount > 0 && (
+                  <span
+                    aria-label="Novas mensagens de check-in"
+                    className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-blue-600 ring-2 ring-white dark:ring-slate-900"
+                  />
+                )}
+              </div>
               <span>Histórico</span>
             </button>
             <button

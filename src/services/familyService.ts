@@ -10,6 +10,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
   DEFAULT_BRAZIL_CENTER,
@@ -546,6 +547,47 @@ export async function deleteSafeZone(params: {
   }
 }
 
+function getFirestoreCommitUrl(): string {
+  return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents:commit`;
+}
+
+function getFirestoreDocName(relativePath: string): string {
+  return `projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents/${relativePath}`;
+}
+
+async function postFirestoreRestCommit(
+  user: User,
+  body: Record<string, unknown>,
+  timeoutMs = 6500
+): Promise<{ ok: boolean; status: number; errorText?: string }> {
+  const execute = async (forceRefresh: boolean) => {
+    const idToken = await user.getIdToken(forceRefresh);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(getFirestoreCommitUrl(), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=UTF-8',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const errorText = res.ok ? undefined : await res.text().catch(() => '');
+      return { ok: res.ok, status: res.status, errorText };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const first = await execute(false);
+  if (first.status === 401) {
+    return execute(true);
+  }
+  return first;
+}
+
 export async function createFamilyCheckIn(params: {
   user: User;
   circle: FamilyCircle;
@@ -553,6 +595,7 @@ export async function createFamilyCheckIn(params: {
   type: CheckInType;
   message: string;
   targetDeviceId?: string;
+  extraMemberUids?: string[];
 }): Promise<string> {
   const checkInId = generateReverseTimeId('chk');
   const path = `circles/${params.circle.circleId}/checkIns/${checkInId}`;
@@ -579,42 +622,120 @@ export async function createFamilyCheckIn(params: {
   const lng = clampNumber(params.device.lng, -180, 180);
 
   const memberUids = Array.from(
-    new Set([params.user.uid, ...(params.circle.memberUids ?? [])].filter(Boolean))
+    new Set(
+      [
+        params.user.uid,
+        ...(params.circle.memberUids ?? []),
+        ...(params.extraMemberUids ?? []),
+      ].filter(Boolean)
+    )
   ).slice(0, BLUEPRINT_LIMITS.MAX_MEMBERS);
 
-  try {
-    await setDoc(doc(db, 'circles', params.circle.circleId, 'checkIns', checkInId), {
-      checkInId,
-      circleId: params.circle.circleId,
-      authorUid: params.user.uid,
-      deviceId: params.device.deviceId,
-      memberName: cleanMemberName,
-      deviceName: cleanDeviceName,
-      type: params.type,
-      ...(cleanTargetDeviceId ? { targetDeviceId: cleanTargetDeviceId } : {}),
-      message: cleanMessage,
-      lat,
-      lng,
-      circleMemberUids: memberUids,
-      createdAt: serverTimestamp(),
-    });
-    void dispatchCircleWebPush({
-      user: params.user,
-      circle: params.circle,
-      senderDeviceId: params.device.deviceId,
-      targetDeviceId: cleanTargetDeviceId,
-      checkInId,
-      kind: params.type,
-      memberName: cleanMemberName,
-      deviceName: cleanDeviceName,
-      message: cleanMessage,
-      lat,
-      lng,
-    });
-    return checkInId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+  const restFields: Record<string, unknown> = {
+    checkInId: { stringValue: checkInId },
+    circleId: { stringValue: params.circle.circleId },
+    authorUid: { stringValue: params.user.uid },
+    deviceId: { stringValue: params.device.deviceId },
+    memberName: { stringValue: cleanMemberName },
+    deviceName: { stringValue: cleanDeviceName },
+    type: { stringValue: params.type },
+    message: { stringValue: cleanMessage },
+    lat: { doubleValue: lat },
+    lng: { doubleValue: lng },
+    circleMemberUids: {
+      arrayValue: {
+        values: memberUids.map((uid) => ({ stringValue: uid })),
+      },
+    },
+  };
+  if (cleanTargetDeviceId) {
+    restFields.targetDeviceId = { stringValue: cleanTargetDeviceId };
   }
+
+  let deliveredViaRest = false;
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    try {
+      const restRes = await postFirestoreRestCommit(params.user, {
+        writes: [
+          {
+            update: {
+              name: getFirestoreDocName(path),
+              fields: restFields,
+            },
+            currentDocument: { exists: false },
+            updateTransforms: [
+              {
+                fieldPath: 'createdAt',
+                setToServerValue: 'REQUEST_TIME',
+              },
+            ],
+          },
+        ],
+      });
+      if (restRes.ok) {
+        deliveredViaRest = true;
+      } else if (restRes.status === 400 || restRes.status === 403) {
+        handleFirestoreError(
+          new Error(
+            restRes.errorText || `Firestore HTTP ${restRes.status}`
+          ),
+          OperationType.CREATE,
+          path
+        );
+      }
+    } catch (restErr) {
+      // If handleFirestoreError already formatted a FirestoreErrorInfo error, rethrow it
+      if (
+        restErr instanceof Error &&
+        restErr.message.startsWith('{"error":')
+      ) {
+        throw restErr;
+      }
+      // Network/timeout errors fall through cleanly to Firestore SDK write below
+    }
+  }
+
+  if (!deliveredViaRest) {
+    try {
+      await setDoc(doc(db, 'circles', params.circle.circleId, 'checkIns', checkInId), {
+        checkInId,
+        circleId: params.circle.circleId,
+        authorUid: params.user.uid,
+        deviceId: params.device.deviceId,
+        memberName: cleanMemberName,
+        deviceName: cleanDeviceName,
+        type: params.type,
+        ...(cleanTargetDeviceId ? { targetDeviceId: cleanTargetDeviceId } : {}),
+        message: cleanMessage,
+        lat,
+        lng,
+        circleMemberUids: memberUids,
+        createdAt: serverTimestamp(),
+      });
+    } catch (error) {
+      const existingSnap = await getDoc(
+        doc(db, 'circles', params.circle.circleId, 'checkIns', checkInId)
+      ).catch(() => null);
+      if (!existingSnap?.exists()) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+      }
+    }
+  }
+
+  void dispatchCircleWebPush({
+    user: params.user,
+    circle: params.circle,
+    senderDeviceId: params.device.deviceId,
+    targetDeviceId: cleanTargetDeviceId,
+    checkInId,
+    kind: params.type,
+    memberName: cleanMemberName,
+    deviceName: cleanDeviceName,
+    message: cleanMessage,
+    lat,
+    lng,
+  });
+  return checkInId;
 }
 
 export async function upsertPushSubscription(params: {
@@ -743,16 +864,63 @@ export async function acknowledgeDistressAlert(params: {
   memberName: string;
 }): Promise<void> {
   const path = `circles/${params.circleId}/checkIns/${params.checkInId}`;
+  const cleanName = sanitizeText(
+    params.memberName,
+    BLUEPRINT_LIMITS.DISPLAY_NAME_MAX,
+    'Familiar'
+  );
+
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    try {
+      const restRes = await postFirestoreRestCommit(params.user, {
+        writes: [
+          {
+            update: {
+              name: getFirestoreDocName(path),
+              fields: {
+                acknowledgedByUid: { stringValue: params.user.uid },
+                acknowledgedByName: { stringValue: cleanName },
+              },
+            },
+            currentDocument: { exists: true },
+            updateMask: {
+              fieldPaths: ['acknowledgedByUid', 'acknowledgedByName'],
+            },
+            updateTransforms: [
+              {
+                fieldPath: 'acknowledgedAt',
+                setToServerValue: 'REQUEST_TIME',
+              },
+            ],
+          },
+        ],
+      });
+      if (restRes.ok) {
+        return;
+      }
+      if (restRes.status === 400 || restRes.status === 403) {
+        handleFirestoreError(
+          new Error(restRes.errorText || `Firestore HTTP ${restRes.status}`),
+          OperationType.UPDATE,
+          path
+        );
+      }
+    } catch (restErr) {
+      if (
+        restErr instanceof Error &&
+        restErr.message.startsWith('{"error":')
+      ) {
+        throw restErr;
+      }
+    }
+  }
+
   try {
     await updateDoc(
       doc(db, 'circles', params.circleId, 'checkIns', params.checkInId),
       {
         acknowledgedByUid: params.user.uid,
-        acknowledgedByName: sanitizeText(
-          params.memberName,
-          BLUEPRINT_LIMITS.DISPLAY_NAME_MAX,
-          'Familiar'
-        ),
+        acknowledgedByName: cleanName,
         acknowledgedAt: serverTimestamp(),
       }
     );

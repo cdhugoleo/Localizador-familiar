@@ -410,7 +410,7 @@ export const FamilyMap: React.FC<FamilyMapProps> = ({
   };
 
   return (
-    <div className="relative w-full h-full">
+    <div className="relative w-full h-full isolate overflow-hidden">
       <GoogleMap
         key={theme}
         defaultCenter={initialCenter}
