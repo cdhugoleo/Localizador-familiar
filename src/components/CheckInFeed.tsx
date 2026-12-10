@@ -1,84 +1,38 @@
 import React, { useState } from 'react';
-import { User } from 'firebase/auth';
-import { BellRing, CheckCircle2, LocateFixed, MapPin, Send } from 'lucide-react';
+import { BellRing, CheckCircle2, LocateFixed, MapPin } from 'lucide-react';
 import { formatCoords, formatRelativeTime } from '../lib/geo';
-import { createFamilyCheckIn } from '../services/familyService';
 import type {
-  CheckInType,
   FamilyCheckIn,
   FamilyCircle,
-  FamilyDevice,
   LatLngLiteral,
 } from '../types/family';
 
+export const STANDARD_CHECKIN_MESSAGE = 'check in: estou bem e em segurança';
+
 interface CheckInFeedProps {
-  user: User;
   circle: FamilyCircle;
-  myDevice: FamilyDevice | null;
-  extraMemberUids?: string[];
   checkIns: FamilyCheckIn[];
   onFocusCoords: (coords: LatLngLiteral) => void;
+  onSendStandardCheckIn: () => void | Promise<void>;
+  checkInBusy?: boolean;
   onTriggerDistress: (customMessage?: string) => void | Promise<void>;
   distressSending?: boolean;
   onRequestFamilyLocationNow?: () => void;
   requestingFamilyLocation?: boolean;
 }
 
-const QUICK_MESSAGES = [
-  'Cheguei bem ao destino',
-  'Saindo agora para casa',
-  'Tudo tranquilo por aqui',
-];
-
 export const CheckInFeed: React.FC<CheckInFeedProps> = ({
-  user,
   circle,
-  myDevice,
-  extraMemberUids,
   checkIns,
   onFocusCoords,
+  onSendStandardCheckIn,
+  checkInBusy = false,
   onTriggerDistress,
   distressSending = false,
   onRequestFamilyLocationNow,
   requestingFamilyLocation = false,
 }) => {
-  const [message, setMessage] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [sentMsg, setSentMsg] = useState<string | null>(null);
-
-  const sendEvent = async (type: CheckInType, text: string) => {
-    if (!myDevice) {
-      setErrorMsg('Seu aparelho principal ainda não está vinculado ao círculo.');
-      return;
-    }
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    setErrorMsg(null);
-    setSentMsg(null);
-    setSubmitting(true);
-    try {
-      await createFamilyCheckIn({
-        user,
-        circle,
-        device: myDevice,
-        type,
-        message: trimmed,
-        extraMemberUids,
-      });
-      if (type === 'checkin') {
-        setMessage('');
-        setSentMsg('Mensagem enviada para todos do círculo.');
-        window.setTimeout(() => setSentMsg(null), 4000);
-      }
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Erro ao registrar check-in.'
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  const [sosMessage, setSosMessage] = useState('');
 
   return (
     <div className="space-y-4">
@@ -91,50 +45,25 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
         </p>
       </div>
 
-      <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void sendEvent('checkin', message);
-          }}
-          className="flex gap-2"
+      <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-2.5">
+        <button
+          type="button"
+          disabled={checkInBusy}
+          onClick={() => void onSendStandardCheckIn()}
+          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded-lg transition-colors"
         >
-          <input
-            type="text"
-            maxLength={160}
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-            placeholder="Mensagem de check-in ou pedido de socorro..."
-            className="flex-1 min-w-0 px-3 py-2 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-          />
-          <button
-            type="submit"
-            disabled={submitting || !message.trim()}
-            aria-label="Enviar check-in"
-            className="px-3 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Send className="w-3.5 h-3.5" />
-          </button>
-        </form>
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          {checkInBusy ? 'Enviando Check-in...' : 'Fazer Check-in'}
+        </button>
 
-        <div className="flex flex-wrap gap-1.5">
-          {QUICK_MESSAGES.map((preset) => (
-            <button
-              key={preset}
-              type="button"
-              disabled={submitting}
-              onClick={() => void sendEvent('checkin', preset)}
-              className="px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-500 hover:text-blue-700 dark:hover:text-blue-300 rounded-md transition-colors"
-            >
-              {preset}
-            </button>
-          ))}
-        </div>
+        <p className="text-[11px] text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5">
+          Mensagem padrão: <span className="font-medium text-slate-900 dark:text-slate-100">{STANDARD_CHECKIN_MESSAGE}</span>
+        </p>
 
         {onRequestFamilyLocationNow && (
           <button
             type="button"
-            disabled={submitting || requestingFamilyLocation}
+            disabled={checkInBusy || requestingFamilyLocation}
             onClick={onRequestFamilyLocationNow}
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-teal-800 dark:text-teal-200 bg-teal-50 dark:bg-teal-950/45 hover:bg-teal-100 dark:hover:bg-teal-900/50 border border-teal-200 dark:border-teal-900 rounded-lg transition-colors disabled:opacity-60"
           >
@@ -145,34 +74,35 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
           </button>
         )}
 
-        <button
-          type="button"
-          disabled={submitting || distressSending}
-          onClick={() => {
-            const custom = message.trim() || undefined;
-            void Promise.resolve(onTriggerDistress(custom)).then(() => {
-              if (custom) setMessage('');
-            });
-          }}
-          className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-red-800 dark:text-red-200 bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-900/50 border border-red-200 dark:border-red-900 rounded-lg transition-colors disabled:opacity-60"
-        >
-          <BellRing className="w-3.5 h-3.5" />
-          {distressSending
-            ? 'Enviando Pedido de Socorro...'
-            : message.trim()
-              ? 'Enviar Socorro com esta mensagem'
-              : 'Enviar Pedido de Socorro agora'}
-        </button>
+        <div className="pt-1 border-t border-slate-200 dark:border-slate-700 space-y-2">
+          <input
+            type="text"
+            maxLength={140}
+            value={sosMessage}
+            onChange={(e) => setSosMessage(e.target.value)}
+            placeholder="Detalhe opcional para Pedido de Socorro..."
+            className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-600"
+          />
 
-        {sentMsg && (
-          <p className="text-xs font-medium text-teal-700 dark:text-teal-400">
-            {sentMsg}
-          </p>
-        )}
-
-        {errorMsg && (
-          <p className="text-xs text-red-700 dark:text-red-300">{errorMsg}</p>
-        )}
+          <button
+            type="button"
+            disabled={distressSending}
+            onClick={() => {
+              const custom = sosMessage.trim() || undefined;
+              void Promise.resolve(onTriggerDistress(custom)).then(() => {
+                if (custom) setSosMessage('');
+              });
+            }}
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-red-800 dark:text-red-200 bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-900/50 border border-red-200 dark:border-red-900 rounded-lg transition-colors disabled:opacity-60"
+          >
+            <BellRing className="w-3.5 h-3.5" />
+            {distressSending
+              ? 'Enviando Pedido de Socorro...'
+              : sosMessage.trim()
+                ? 'Enviar Socorro com esta mensagem'
+                : 'Enviar Pedido de Socorro agora'}
+          </button>
+        </div>
       </div>
 
       {checkIns.length === 0 ? (
@@ -182,7 +112,7 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
             Nenhum check-in registrado
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Envie um check-in acima para registrar sua chegada ou atualizar sua família.
+            Toque em Fazer Check-in acima para avisar sua família que você está bem.
           </p>
         </div>
       ) : (

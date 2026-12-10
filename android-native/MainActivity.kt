@@ -15,12 +15,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.telephony.SmsManager
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -53,7 +55,7 @@ class MainActivity : BridgeActivity() {
         private const val KEY_OTA_DIR = "active_bundle_dir"
         private const val KEY_OTA_VERSION = "active_bundle_version"
         private const val KEY_OTA_NATIVE_VERSION = "active_bundle_native_version"
-        private const val NATIVE_VERSION = 6
+        private const val NATIVE_VERSION = 7
         private const val BRAND_BLUE_HEX = "#1D4ED8"
         private const val TEST_CHANNEL_ID = "sf_test_notifications"
     }
@@ -764,7 +766,17 @@ class MainActivity : BridgeActivity() {
         ) {
             needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.SEND_SMS)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECEIVE_SMS)
+        }
         if (needed.isNotEmpty()) {
+            getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("sms_perm_requested", true)
+                .apply()
             requestRuntimePerms.launch(needed.toTypedArray())
         } else {
             promptIgnoreBatteryOptimizationsIfNeeded()
@@ -951,6 +963,155 @@ class MainActivity : BridgeActivity() {
                     )
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun hasSmsPermission(): Boolean {
+            val canSend = ContextCompat.checkSelfPermission(
+                this@MainActivity,
+                Manifest.permission.SEND_SMS
+            ) == PackageManager.PERMISSION_GRANTED
+            val canReceive = ContextCompat.checkSelfPermission(
+                this@MainActivity,
+                Manifest.permission.RECEIVE_SMS
+            ) == PackageManager.PERMISSION_GRANTED
+            return canSend && canReceive
+        }
+
+        @JavascriptInterface
+        fun requestSmsPermission() {
+            runOnUiThread {
+                val missing = mutableListOf<String>()
+                if (ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.SEND_SMS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    missing.add(Manifest.permission.SEND_SMS)
+                }
+                if (ContextCompat.checkSelfPermission(
+                        this@MainActivity,
+                        Manifest.permission.RECEIVE_SMS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    missing.add(Manifest.permission.RECEIVE_SMS)
+                }
+                if (missing.isEmpty()) return@runOnUiThread
+
+                val otaPrefs = getSharedPreferences(OTA_PREFS, Context.MODE_PRIVATE)
+                val requestedBefore = otaPrefs.getBoolean("sms_perm_requested", false)
+                val canShowRationale = missing.any {
+                    ActivityCompat.shouldShowRequestPermissionRationale(this@MainActivity, it)
+                }
+                if (requestedBefore && !canShowRationale) {
+                    runCatching {
+                        startActivity(
+                            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                        )
+                    }
+                    return@runOnUiThread
+                }
+
+                otaPrefs.edit().putBoolean("sms_perm_requested", true).apply()
+                requestRuntimePerms.launch(missing.toTypedArray())
+            }
+        }
+
+        @JavascriptInterface
+        fun sendCircleSms(payloadJson: String): String {
+            if (ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.SEND_SMS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("sentCount", 0)
+                    put("failedCount", 0)
+                    put("error", "Permissão de envio de SMS não liberada neste celular.")
+                }.toString()
+            }
+
+            val obj = runCatching { JSONObject(payloadJson) }.getOrNull()
+                ?: return JSONObject().apply {
+                    put("ok", false)
+                    put("sentCount", 0)
+                    put("failedCount", 0)
+                    put("error", "Dados de SMS inválidos.")
+                }.toString()
+
+            val message = obj.optString("message").trim()
+            val phonesArr = obj.optJSONArray("phones")
+            if (message.isBlank() || phonesArr == null || phonesArr.length() == 0) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("sentCount", 0)
+                    put("failedCount", 0)
+                    put("error", "Nenhum número de telefone cadastrado para envio.")
+                }.toString()
+            }
+
+            val smsManager: SmsManager? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(SmsManager::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getDefault()
+            }
+
+            if (smsManager == null) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("sentCount", 0)
+                    put("failedCount", 0)
+                    put("error", "Serviço de SMS indisponível neste aparelho.")
+                }.toString()
+            }
+
+            val uniquePhones = LinkedHashSet<String>()
+            for (i in 0 until phonesArr.length()) {
+                val raw = phonesArr.optString(i).trim()
+                val hasPlus = raw.startsWith("+")
+                val digitsOnly = raw.replace(Regex("[^0-9]"), "")
+                if (digitsOnly.length in 8..18) {
+                    val normalized = if (hasPlus) "+$digitsOnly" else digitsOnly
+                    uniquePhones.add(normalized)
+                }
+            }
+
+            if (uniquePhones.isEmpty()) {
+                return JSONObject().apply {
+                    put("ok", false)
+                    put("sentCount", 0)
+                    put("failedCount", 0)
+                    put("error", "Nenhum número de celular válido encontrado no círculo.")
+                }.toString()
+            }
+
+            var sentCount = 0
+            var failedCount = 0
+            for (phone in uniquePhones) {
+                val sent = runCatching {
+                    val parts = smsManager.divideMessage(message)
+                    if (parts.size > 1) {
+                        smsManager.sendMultipartTextMessage(phone, null, parts, null, null)
+                    } else {
+                        smsManager.sendTextMessage(phone, null, message, null, null)
+                    }
+                }.isSuccess
+                if (sent) {
+                    sentCount += 1
+                } else {
+                    failedCount += 1
+                }
+            }
+
+            return JSONObject().apply {
+                put("ok", sentCount > 0)
+                put("sentCount", sentCount)
+                put("failedCount", failedCount)
+            }.toString()
         }
 
         @JavascriptInterface

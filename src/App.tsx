@@ -41,7 +41,10 @@ import {
   X,
 } from 'lucide-react';
 import { AuthOnboarding } from './components/AuthOnboarding';
-import { CheckInFeed } from './components/CheckInFeed';
+import {
+  CheckInFeed,
+  STANDARD_CHECKIN_MESSAGE,
+} from './components/CheckInFeed';
 import { DeviceListPanel } from './components/DeviceListPanel';
 import { FamilyMap } from './components/FamilyMap';
 import { LeafletFamilyMap } from './components/LeafletFamilyMap';
@@ -71,8 +74,11 @@ import {
   showUrgentDistressNotification,
 } from './lib/notifications';
 import {
+  hasNativeSmsPermission,
   isRunningInsideNativeAndroidApk,
   refreshNativeAndroidAuthToken,
+  requestNativeSmsPermission,
+  sendNativeCircleSms,
   startNativeApkGoogleLogin,
   startNativeDistressAlarm,
   stopNativeDistressAlarm,
@@ -88,6 +94,7 @@ import {
   OperationType,
 } from './lib/firebase';
 import {
+  buildGoogleMapsLocationUrl,
   calculateDistanceMeters,
   DEFAULT_BRAZIL_CENTER,
   formatCoords,
@@ -95,6 +102,7 @@ import {
   type GeoFixResult,
   getBestCurrentPosition,
   getMatchingSafeZones,
+  sanitizePhoneNumber,
 } from './lib/geo';
 import {
   getMapsQuotaDateKey,
@@ -1663,47 +1671,151 @@ export default function App() {
     }
   };
 
-  const handleQuickHeaderAction = async () => {
-    if (!sharingEnabled) {
-      await handleToggleSharing(true);
-      return;
-    }
+  const dispatchCircleSmsFallback = useCallback(
+    (params: {
+      kind: 'attention' | 'checkin';
+      senderName: string;
+      message: string;
+      lat: number;
+      lng: number;
+    }): {
+      attempted: boolean;
+      sentCount: number;
+      missingPhones: boolean;
+      permissionDenied: boolean;
+      error?: string;
+    } => {
+      if (!isRunningInsideNativeAndroidApk()) {
+        return {
+          attempted: false,
+          sentCount: 0,
+          missingPhones: false,
+          permissionDenied: false,
+        };
+      }
+      const myId = myDevice?.deviceId || user?.uid;
+      const myPhone = sanitizePhoneNumber(myDevice?.phoneNumber ?? '');
+      const targetPhones = Array.from(
+        new Set(
+          devices
+            .filter((d) => !d.isSimulated && d.deviceId !== myId)
+            .map((d) => sanitizePhoneNumber(d.phoneNumber ?? ''))
+            .filter((p) => Boolean(p) && p !== myPhone)
+        )
+      );
+      if (targetPhones.length === 0) {
+        return {
+          attempted: false,
+          sentCount: 0,
+          missingPhones: true,
+          permissionDenied: false,
+        };
+      }
+      if (!hasNativeSmsPermission()) {
+        requestNativeSmsPermission();
+        return {
+          attempted: false,
+          sentCount: 0,
+          missingPhones: false,
+          permissionDenied: true,
+        };
+      }
+      const mapUrl = buildGoogleMapsLocationUrl(params.lat, params.lng);
+      const smsBody =
+        params.kind === 'attention'
+          ? `[SF-SOCORRO] ${params.senderName}: ${params.message} Posição: ${mapUrl}`
+          : `[SF-CHECKIN] ${params.senderName}: ${params.message} Local: ${mapUrl}`;
+      const res = sendNativeCircleSms({
+        phones: targetPhones,
+        message: smsBody,
+      });
+      return {
+        attempted: true,
+        sentCount: res.sentCount,
+        missingPhones: false,
+        permissionDenied: false,
+        error: res.ok ? undefined : res.error,
+      };
+    },
+    [devices, myDevice?.deviceId, myDevice?.phoneNumber, user?.uid]
+  );
+
+  const sendStandardCheckInNow = async () => {
+    if (quickCheckInBusy) return;
     if (!user || !circle || !effectiveMyDevice) {
       setDistressError('Seu aparelho ainda está conectando ao círculo.');
       return;
     }
     setQuickCheckInBusy(true);
     setDistressError(null);
+    const smsRes = dispatchCircleSmsFallback({
+      kind: 'checkin',
+      senderName: effectiveMyDevice.displayName,
+      message: STANDARD_CHECKIN_MESSAGE,
+      lat: effectiveMyDevice.lat,
+      lng: effectiveMyDevice.lng,
+    });
+    let firestoreOk = false;
     try {
       await createFamilyCheckIn({
         user,
         circle,
         device: effectiveMyDevice,
         type: 'checkin',
-        message: 'Check-in rápido: tudo bem por aqui.',
+        message: STANDARD_CHECKIN_MESSAGE,
         extraMemberUids: circleMemberExtraUids,
       });
+      firestoreOk = true;
       setActiveTab('history');
       setMobileDrawerOpen(true);
-      setDistressSentBanner(
-        recipientCount > 0
-          ? `Check-in enviado para ${recipientCount} ${
-              recipientCount === 1 ? 'outro celular' : 'outros celulares'
-            } do círculo.`
-          : 'Check-in enviado para o círculo familiar.'
-      );
-      window.setTimeout(() => {
-        setDistressSentBanner(null);
-      }, 4500);
     } catch (err) {
-      setDistressError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível enviar o check-in agora.'
-      );
+      if (smsRes.sentCount === 0) {
+        setDistressError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível enviar o check-in agora.'
+        );
+      }
     } finally {
       setQuickCheckInBusy(false);
     }
+
+    if (firestoreOk || smsRes.sentCount > 0) {
+      let bannerText: string;
+      if (smsRes.sentCount > 0 && firestoreOk) {
+        bannerText = `Check-in enviado no app e por SMS para ${smsRes.sentCount} ${
+          smsRes.sentCount === 1 ? 'familiar' : 'familiares'
+        }.`;
+      } else if (smsRes.sentCount > 0) {
+        bannerText = `Check-in enviado por SMS para ${smsRes.sentCount} ${
+          smsRes.sentCount === 1 ? 'familiar' : 'familiares'
+        } (sem internet para sincronizar no app).`;
+      } else if (smsRes.permissionDenied) {
+        bannerText =
+          'Check-in enviado no app. Libere a permissão de SMS que apareceu na tela para enviar automaticamente por SMS.';
+      } else if (smsRes.missingPhones && isRunningInsideNativeAndroidApk()) {
+        bannerText =
+          'Check-in enviado no app. Cadastre os celulares dos familiares na aba Conta para enviar também por SMS.';
+      } else if (recipientCount > 0) {
+        bannerText = `Check-in enviado para ${recipientCount} ${
+          recipientCount === 1 ? 'outro celular' : 'outros celulares'
+        } do círculo.`;
+      } else {
+        bannerText = 'Check-in enviado para o círculo familiar.';
+      }
+      setDistressSentBanner(bannerText);
+      window.setTimeout(() => {
+        setDistressSentBanner(null);
+      }, 5500);
+    }
+  };
+
+  const handleQuickHeaderAction = async () => {
+    if (!sharingEnabled) {
+      await handleToggleSharing(true);
+      return;
+    }
+    await sendStandardCheckInNow();
   };
 
   const handleRequestNotifications = async () => {
@@ -1826,25 +1938,58 @@ export default function App() {
         ? `PEDIDO DE SOCORRO: ${cleanCustom}`
         : 'PEDIDO DE SOCORRO: Preciso de ajuda na minha localização atual.';
 
-      await createFamilyCheckIn({
-        user,
-        circle,
-        device: updatedDevice,
-        type: 'attention',
-        message: distressMessage,
-        extraMemberUids: circleMemberExtraUids,
+      const smsRes = dispatchCircleSmsFallback({
+        kind: 'attention',
+        senderName: updatedDevice.displayName,
+        message: cleanCustom || 'Preciso de ajuda na minha localização atual.',
+        lat: coords.lat,
+        lng: coords.lng,
       });
 
-      setDistressSentBanner(
-        recipientCount > 0
-          ? `Pedido de socorro acionado para ${recipientCount} ${
-              recipientCount === 1 ? 'outro celular' : 'outros celulares'
-            } do círculo.`
-          : 'Pedido de socorro acionado no círculo familiar com sua localização atual.'
-      );
+      let firestoreOk = false;
+      try {
+        await createFamilyCheckIn({
+          user,
+          circle,
+          device: updatedDevice,
+          type: 'attention',
+          message: distressMessage,
+          extraMemberUids: circleMemberExtraUids,
+        });
+        firestoreOk = true;
+      } catch (fsErr) {
+        if (smsRes.sentCount === 0) {
+          throw fsErr;
+        }
+      }
+
+      let bannerText: string;
+      if (smsRes.sentCount > 0 && firestoreOk) {
+        bannerText = `Pedido de socorro acionado no app e por SMS urgente para ${smsRes.sentCount} ${
+          smsRes.sentCount === 1 ? 'familiar' : 'familiares'
+        }.`;
+      } else if (smsRes.sentCount > 0) {
+        bannerText = `Pedido de socorro enviado por SMS urgente para ${smsRes.sentCount} ${
+          smsRes.sentCount === 1 ? 'familiar' : 'familiares'
+        } (sem internet para sincronizar no app).`;
+      } else if (smsRes.permissionDenied) {
+        bannerText =
+          'Pedido de socorro enviado no app. Libere a permissão de SMS para acionar os celulares mesmo com o app fechado.';
+      } else if (smsRes.missingPhones && isRunningInsideNativeAndroidApk()) {
+        bannerText =
+          'Pedido de socorro acionado no app. Cadastre os celulares na aba Conta para disparar SMS de emergência automático.';
+      } else if (recipientCount > 0) {
+        bannerText = `Pedido de socorro acionado para ${recipientCount} ${
+          recipientCount === 1 ? 'outro celular' : 'outros celulares'
+        } do círculo.`;
+      } else {
+        bannerText =
+          'Pedido de socorro acionado no círculo familiar com sua localização atual.';
+      }
+      setDistressSentBanner(bannerText);
       setTimeout(() => {
         setDistressSentBanner(null);
-      }, 6000);
+      }, 6500);
     } catch (err) {
       setDistressError(
         err instanceof Error
@@ -2153,7 +2298,7 @@ export default function App() {
           </div>
         )}
 
-        {activeAlerts.length === 0 && distressSentBanner && (
+        {incomingAlertsFromOthers.length === 0 && distressSentBanner && (
           <div className="bg-teal-700 text-white px-4 sm:px-6 py-2.5 text-xs sm:text-sm flex items-center justify-between gap-3 shrink-0 z-20">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
@@ -2443,16 +2588,15 @@ export default function App() {
 
               {activeTab === 'history' && (
                 <CheckInFeed
-                  user={user}
                   circle={circle}
-                  myDevice={effectiveMyDevice}
-                  extraMemberUids={circleMemberExtraUids}
                   checkIns={checkIns}
                   onFocusCoords={(coords) => {
                     setFocusTarget(coords);
                     setMapOpened(true);
                     setMobileDrawerOpen(false);
                   }}
+                  onSendStandardCheckIn={() => sendStandardCheckInNow()}
+                  checkInBusy={quickCheckInBusy}
                   onTriggerDistress={(customMsg) =>
                     handleTriggerDistressNow(customMsg)
                   }

@@ -43,6 +43,7 @@ for (const ktFile of [
   'BackgroundAlertEngine.kt',
   'AlertPollReceiver.kt',
   'AlertCheckWorker.kt',
+  'SosSmsReceiver.kt',
 ]) {
   fs.copyFileSync(
     path.join(root, 'android-native', ktFile),
@@ -162,6 +163,8 @@ const requiredPermissions = [
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.REQUEST_INSTALL_PACKAGES',
   'android.permission.SCHEDULE_EXACT_ALARM',
+  'android.permission.SEND_SMS',
+  'android.permission.RECEIVE_SMS',
 ];
 
 const missingPerms = requiredPermissions
@@ -169,8 +172,15 @@ const missingPerms = requiredPermissions
   .map((perm) => `    <uses-permission android:name="${perm}" />`)
   .join('\n');
 
-if (missingPerms) {
-  manifest = manifest.replace('<application', `${missingPerms}\n\n    <application`);
+const telephonyFeature = !manifest.includes('android.hardware.telephony')
+  ? '    <uses-feature android:name="android.hardware.telephony" android:required="false" />\n'
+  : '';
+
+if (missingPerms || telephonyFeature) {
+  manifest = manifest.replace(
+    '<application',
+    `${missingPerms ? `${missingPerms}\n` : ''}${telephonyFeature}\n    <application`
+  );
 }
 
 if (!manifest.includes('android:showWhenLocked')) {
@@ -222,6 +232,21 @@ if (!manifest.includes('LocationForegroundService')) {
         </receiver>
     </application>`;
   manifest = manifest.replace('</application>', nativeComponents);
+}
+
+if (!manifest.includes('SosSmsReceiver')) {
+  const smsReceiverBlock = `
+        <receiver
+            android:name=".SosSmsReceiver"
+            android:enabled="true"
+            android:exported="true"
+            android:permission="android.permission.BROADCAST_SMS">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED" />
+            </intent-filter>
+        </receiver>
+    </application>`;
+  manifest = manifest.replace('</application>', smsReceiverBlock);
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');

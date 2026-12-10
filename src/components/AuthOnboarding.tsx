@@ -43,6 +43,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   );
   const [roleLabel, setRoleLabel] = useState('Responsável');
   const [deviceName, setDeviceName] = useState('Meu Celular');
+  const [phoneNumber, setPhoneNumber] = useState('');
   const [avatarColor, setAvatarColor] = useState<string>(AVATAR_PALETTE[0]);
   const [consentChecked, setConsentChecked] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -66,6 +67,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
           roleLabel,
           deviceName,
           avatarColor,
+          phoneNumber,
           initialCoords: currentCoords,
           sharingEnabled: consentChecked,
         });
@@ -78,6 +80,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
           roleLabel,
           deviceName,
           avatarColor,
+          phoneNumber,
           initialCoords: currentCoords,
           sharingEnabled: consentChecked,
         });
@@ -383,6 +386,26 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               </div>
 
               <div>
+                <label
+                  htmlFor="member-phone"
+                  className="block text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Seu celular com DDD (SMS)
+                </label>
+                <input
+                  id="member-phone"
+                  type="tel"
+                  inputMode="tel"
+                  maxLength={20}
+                  value={phoneNumber}
+                  onChange={(e) => setPhoneNumber(e.target.value)}
+                  placeholder="Ex.: (11) 99999-9999"
+                  className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+            </div>
+
+            <div>
                 <span className="block text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Cor no mapa
                 </span>
@@ -402,7 +425,6 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                     </button>
                   ))}
                 </div>
-              </div>
             </div>
 
             <label className="flex items-start gap-2.5 p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg cursor-pointer">

@@ -31,6 +31,34 @@ export function formatCoords(lat: number, lng: number): string {
   return `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
 }
 
+export function buildGoogleMapsLocationUrl(lat: number, lng: number): string {
+  return `https://maps.google.com/?q=${lat.toFixed(5)},${lng.toFixed(5)}`;
+}
+
+export function sanitizePhoneNumber(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/[^0-9]/g, '');
+  if (digits.length < 8) return '';
+  return `${hasPlus ? '+' : ''}${digits}`.slice(0, 20);
+}
+
+export function formatPhoneDisplay(raw?: string | null): string {
+  if (!raw) return '';
+  const digits = raw.replace(/[^0-9]/g, '');
+  if (raw.startsWith('+55') && digits.length === 13) {
+    return `+55 (${digits.slice(2, 4)}) ${digits.slice(4, 9)}-${digits.slice(9)}`;
+  }
+  if (digits.length === 11) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+  }
+  if (digits.length === 10) {
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  }
+  return raw;
+}
+
 export function formatRelativeTime(date: Date | null | undefined): string {
   if (!date) return 'agora';
   const diffSeconds = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));

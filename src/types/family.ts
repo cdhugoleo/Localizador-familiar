@@ -17,6 +17,7 @@ export const BLUEPRINT_LIMITS = {
   ADDRESS_LABEL_MAX: 140,
   SAFE_ZONE_NAME_MAX: 50,
   CHECKIN_MESSAGE_MAX: 160,
+  PHONE_NUMBER_MAX: 20,
   MAX_MEMBERS: 15,
   MAX_DEVICES: 20,
   MAX_SAFE_ZONES: 20,
@@ -66,6 +67,7 @@ export interface FamilyDevice {
   roleLabel: string;
   deviceName: string;
   avatarColor: string;
+  phoneNumber?: string;
   isSimulated: boolean;
   sharingEnabled: boolean;
   lat: number;

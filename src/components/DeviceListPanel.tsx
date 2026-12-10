@@ -17,6 +17,7 @@ import {
   calculateDistanceMeters,
   DEFAULT_BRAZIL_CENTER,
   formatDistance,
+  formatPhoneDisplay,
   formatRelativeTime,
   getMatchingSafeZones,
 } from '../lib/geo';
@@ -411,6 +412,21 @@ export const DeviceListPanel: React.FC<DeviceListPanelProps> = ({
                           </span>
                         )}
                       </div>
+                      {!dev.isSimulated && (
+                        <div className="text-[11px] font-mono tabular-nums">
+                          {dev.phoneNumber ? (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              SMS: {formatPhoneDisplay(dev.phoneNumber)}
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 dark:text-amber-400 font-sans">
+                              {isMine
+                                ? 'Cadastre seu celular na aba Conta para receber SMS'
+                                : 'Sem celular cadastrado para SMS'}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </button>
                 </div>

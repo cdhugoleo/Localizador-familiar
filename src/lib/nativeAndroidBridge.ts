@@ -53,6 +53,9 @@ export interface SegurancaFamiliarAndroidInterface {
   requestExactAlarmPermission?: () => void;
   hasBackgroundLocationPermission?: () => boolean;
   requestBackgroundLocationPermission?: () => void;
+  hasSmsPermission?: () => boolean;
+  requestSmsPermission?: () => void;
+  sendCircleSms?: (payloadJson: string) => string;
   showTestNativeNotification?: () => void;
   showFamilyNotification?: (payloadJson: string) => void;
   getAppVersionInfo?: () => string;
@@ -348,6 +351,65 @@ export function requestNativeBackgroundLocationPermission(): void {
     bridge.requestBackgroundLocationPermission?.();
   } catch {
     // Ignore bridge errors
+  }
+}
+
+export function hasNativeSmsPermission(): boolean {
+  const bridge = getBridge();
+  if (!bridge) return false;
+  try {
+    return bridge.hasSmsPermission ? Boolean(bridge.hasSmsPermission()) : false;
+  } catch {
+    return false;
+  }
+}
+
+export function requestNativeSmsPermission(): void {
+  const bridge = getBridge();
+  if (!bridge) return;
+  try {
+    bridge.requestSmsPermission?.();
+  } catch {
+    // Ignore bridge errors
+  }
+}
+
+export interface NativeSmsSendResult {
+  ok: boolean;
+  sentCount: number;
+  failedCount: number;
+  error?: string;
+}
+
+export function sendNativeCircleSms(payload: {
+  phones: string[];
+  message: string;
+}): NativeSmsSendResult {
+  const bridge = getBridge();
+  if (!bridge?.sendCircleSms) {
+    return {
+      ok: false,
+      sentCount: 0,
+      failedCount: payload.phones.length,
+      error: 'Esta versão do APK ainda não suporta SMS automático.',
+    };
+  }
+  try {
+    const raw = bridge.sendCircleSms(JSON.stringify(payload));
+    const parsed = JSON.parse(raw) as Partial<NativeSmsSendResult>;
+    return {
+      ok: Boolean(parsed.ok),
+      sentCount: typeof parsed.sentCount === 'number' ? parsed.sentCount : 0,
+      failedCount: typeof parsed.failedCount === 'number' ? parsed.failedCount : 0,
+      error: parsed.error,
+    };
+  } catch {
+    return {
+      ok: false,
+      sentCount: 0,
+      failedCount: payload.phones.length,
+      error: 'Erro ao acionar o envio de SMS no aparelho.',
+    };
   }
 }
 

@@ -17,6 +17,7 @@ import {
   generateInviteCode,
   generateReverseTimeId,
   generateSafeId,
+  sanitizePhoneNumber,
 } from '../lib/geo';
 import {
   BLUEPRINT_LIMITS,
@@ -92,6 +93,7 @@ export async function createFamilyCircle(params: {
   roleLabel: string;
   deviceName: string;
   avatarColor: string;
+  phoneNumber?: string;
   initialCoords?: LatLngLiteral | null;
   sharingEnabled: boolean;
   batteryLevel?: number;
@@ -104,6 +106,7 @@ export async function createFamilyCircle(params: {
     roleLabel,
     deviceName,
     avatarColor,
+    phoneNumber = '',
     initialCoords,
     sharingEnabled,
     batteryLevel = 85,
@@ -113,6 +116,7 @@ export async function createFamilyCircle(params: {
   const circleId = generateSafeId('cir');
   const inviteCode = generateInviteCode();
   const coords = initialCoords ?? DEFAULT_BRAZIL_CENTER;
+  const cleanPhone = sanitizePhoneNumber(phoneNumber);
 
   const batch = writeBatch(db);
 
@@ -148,6 +152,7 @@ export async function createFamilyCircle(params: {
     roleLabel: sanitizeText(roleLabel, BLUEPRINT_LIMITS.ROLE_LABEL_MAX, 'Responsável'),
     deviceName: sanitizeText(deviceName, BLUEPRINT_LIMITS.DEVICE_NAME_MAX, 'Celular Principal'),
     avatarColor: /^#[0-9A-Fa-f]{6}$/.test(avatarColor) ? avatarColor : '#1D4ED8',
+    ...(cleanPhone ? { phoneNumber: cleanPhone } : {}),
     isSimulated: false,
     sharingEnabled,
     lat: clampNumber(coords.lat, -90, 90),
@@ -184,6 +189,7 @@ export async function joinFamilyCircle(params: {
   roleLabel: string;
   deviceName: string;
   avatarColor: string;
+  phoneNumber?: string;
   initialCoords?: LatLngLiteral | null;
   sharingEnabled: boolean;
   batteryLevel?: number;
@@ -196,6 +202,7 @@ export async function joinFamilyCircle(params: {
     roleLabel,
     deviceName,
     avatarColor,
+    phoneNumber = '',
     initialCoords,
     sharingEnabled,
     batteryLevel = 85,
@@ -225,6 +232,7 @@ export async function joinFamilyCircle(params: {
 
   const { circleId, circleName } = inviteData!;
   const coords = initialCoords ?? DEFAULT_BRAZIL_CENTER;
+  const cleanPhone = sanitizePhoneNumber(phoneNumber);
   const batch = writeBatch(db);
 
   const circleRef = doc(db, 'circles', circleId);
@@ -244,6 +252,7 @@ export async function joinFamilyCircle(params: {
     roleLabel: sanitizeText(roleLabel, BLUEPRINT_LIMITS.ROLE_LABEL_MAX, 'Membro'),
     deviceName: sanitizeText(deviceName, BLUEPRINT_LIMITS.DEVICE_NAME_MAX, 'Meu Celular'),
     avatarColor: /^#[0-9A-Fa-f]{6}$/.test(avatarColor) ? avatarColor : '#0F766E',
+    ...(cleanPhone ? { phoneNumber: cleanPhone } : {}),
     isSimulated: false,
     sharingEnabled,
     lat: clampNumber(coords.lat, -90, 90),
@@ -386,8 +395,10 @@ export async function updateDeviceProfile(params: {
   roleLabel: string;
   deviceName: string;
   avatarColor: string;
+  phoneNumber?: string;
 }): Promise<void> {
   const path = `circles/${params.circleId}/members/${params.deviceId}`;
+  const cleanPhone = sanitizePhoneNumber(params.phoneNumber ?? '');
   try {
     await updateDoc(doc(db, 'circles', params.circleId, 'members', params.deviceId), {
       displayName: sanitizeText(params.displayName, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX, 'Familiar'),
@@ -396,6 +407,7 @@ export async function updateDeviceProfile(params: {
       avatarColor: /^#[0-9A-Fa-f]{6}$/.test(params.avatarColor)
         ? params.avatarColor
         : '#1D4ED8',
+      phoneNumber: cleanPhone,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
