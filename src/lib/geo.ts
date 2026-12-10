@@ -83,6 +83,78 @@ export function getMatchingSafeZones(
   );
 }
 
+export function isResponsavelRole(roleLabel?: string | null): boolean {
+  if (!roleLabel) return false;
+  const normalized = roleLabel
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+    .replace(/\s+/g, ' ');
+  return normalized === 'responsavel' || /^responsavel(\b|$)/.test(normalized);
+}
+
+export function getSafeZoneExitRadiusMeters(radiusMeters: number): number {
+  const margin = Math.max(35, Math.min(80, Math.round(radiusMeters * 0.15)));
+  return radiusMeters + margin;
+}
+
+export function computeNextSafeZoneState(params: {
+  position: LatLngLiteral;
+  accuracy?: number;
+  zones: SafeZone[];
+  previousZoneIds: string[];
+}): {
+  nextZoneIds: string[];
+  activeZones: SafeZone[];
+  enteredZones: SafeZone[];
+  exitedZones: SafeZone[];
+} {
+  const { position, accuracy, zones, previousZoneIds } = params;
+  const safeAccuracy =
+    typeof accuracy === 'number' && Number.isFinite(accuracy) && accuracy >= 0
+      ? accuracy
+      : 20;
+
+  const validZoneIds = new Set(zones.map((z) => z.zoneId));
+  const prevSet = new Set(previousZoneIds.filter((id) => validZoneIds.has(id)));
+
+  const activeZones: SafeZone[] = [];
+  const enteredZones: SafeZone[] = [];
+  const exitedZones: SafeZone[] = [];
+
+  for (const zone of zones) {
+    const dist = calculateDistanceMeters(position, {
+      lat: zone.lat,
+      lng: zone.lng,
+    });
+    const wasInside = prevSet.has(zone.zoneId);
+
+    if (!wasInside) {
+      const entryAccuracyLimit = Math.max(200, zone.radiusMeters * 1.2);
+      if (dist <= zone.radiusMeters && safeAccuracy <= entryAccuracyLimit) {
+        activeZones.push(zone);
+        enteredZones.push(zone);
+      }
+    } else {
+      const exitRadius = getSafeZoneExitRadiusMeters(zone.radiusMeters);
+      const exitAccuracyLimit = Math.max(150, zone.radiusMeters * 0.85);
+      if (dist > exitRadius && safeAccuracy <= exitAccuracyLimit) {
+        exitedZones.push(zone);
+      } else {
+        activeZones.push(zone);
+      }
+    }
+  }
+
+  return {
+    nextZoneIds: activeZones.map((z) => z.zoneId),
+    activeZones,
+    enteredZones,
+    exitedZones,
+  };
+}
+
 export function generateInviteCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let result = '';

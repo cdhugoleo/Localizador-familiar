@@ -192,7 +192,7 @@ service cloud.firestore {
         && isValidId(data.deviceId)
         && data.memberName is string && data.memberName.size() >= 1 && data.memberName.size() <= 50
         && data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 50
-        && data.type in ['checkin', 'attention', 'zone_entry', 'location_request']
+        && data.type in ['checkin', 'attention', 'zone_entry', 'zone_exit', 'location_request']
         && (!('targetDeviceId' in data) || isValidId(data.targetDeviceId))
         && data.message is string && data.message.size() >= 1 && data.message.size() <= 160
         && data.lat is number && data.lat >= -90 && data.lat <= 90

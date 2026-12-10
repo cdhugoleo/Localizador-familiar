@@ -68,6 +68,11 @@
             android:exported="false" />
 
         <receiver
+            android:name=".GeofenceReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver
             android:name=".SosSmsReceiver"
             android:enabled="true"
             android:exported="true"

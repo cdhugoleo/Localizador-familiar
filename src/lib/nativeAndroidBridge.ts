@@ -1,11 +1,20 @@
 import type { LatLngLiteral } from '../types/family';
 
+export interface NativeSafeZoneConfigItem {
+  zoneId: string;
+  name: string;
+  lat: number;
+  lng: number;
+  radiusMeters: number;
+}
+
 export interface NativeBackgroundTrackingConfig {
   circleId: string;
   deviceId: string;
   uid: string;
   memberName: string;
   deviceName: string;
+  roleLabel?: string;
   projectId: string;
   databaseId: string;
   apiKey: string;
@@ -13,6 +22,15 @@ export interface NativeBackgroundTrackingConfig {
   refreshToken?: string;
   intervalMs: number;
   sharingEnabled?: boolean;
+  safeZones?: NativeSafeZoneConfigItem[];
+  circlePhones?: string[];
+  memberUids?: string[];
+}
+
+export interface NativeSafeZoneState {
+  inSafeZone: boolean;
+  zoneIds: string[];
+  zoneNames: string[];
 }
 
 export interface NativeDistressPayload {
@@ -60,6 +78,8 @@ export interface SegurancaFamiliarAndroidInterface {
   showFamilyNotification?: (payloadJson: string) => void;
   getAppVersionInfo?: () => string;
   checkAndInstallUpdate?: (githubRepo: string, currentBundleVersion: string) => void;
+  getNativeSafeZoneState?: () => string;
+  reportLocationFix?: (payloadJson: string) => void;
   isNativeApk?: () => boolean;
 }
 
@@ -67,6 +87,7 @@ declare global {
   interface Window {
     SegurancaFamiliarAndroid?: SegurancaFamiliarAndroidInterface;
     __sfOnNativeLocation?: (payloadJson: string) => void;
+    __sfOnNativeZoneState?: (payloadJson: string) => void;
     __sfOnNativeGoogleAuth?: (payloadJson: string) => void;
     __sfOnNativeUpdateStatus?: (payloadJson: string) => void;
   }
@@ -264,6 +285,65 @@ export function subscribeNativeLocationUpdates(
   return () => {
     delete window.__sfOnNativeLocation;
   };
+}
+
+export function getNativeSafeZoneState(): NativeSafeZoneState | null {
+  const bridge = getBridge();
+  if (!bridge?.getNativeSafeZoneState) return null;
+  try {
+    const raw = bridge.getNativeSafeZoneState();
+    const parsed = JSON.parse(raw) as Partial<NativeSafeZoneState>;
+    return {
+      inSafeZone: Boolean(parsed.inSafeZone),
+      zoneIds: Array.isArray(parsed.zoneIds)
+        ? parsed.zoneIds.filter((x): x is string => typeof x === 'string')
+        : [],
+      zoneNames: Array.isArray(parsed.zoneNames)
+        ? parsed.zoneNames.filter((x): x is string => typeof x === 'string')
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeNativeZoneState(
+  onZoneState: (state: NativeSafeZoneState) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  window.__sfOnNativeZoneState = (payloadJson: string) => {
+    try {
+      const parsed = JSON.parse(payloadJson) as Partial<NativeSafeZoneState>;
+      onZoneState({
+        inSafeZone: Boolean(parsed.inSafeZone),
+        zoneIds: Array.isArray(parsed.zoneIds)
+          ? parsed.zoneIds.filter((x): x is string => typeof x === 'string')
+          : [],
+        zoneNames: Array.isArray(parsed.zoneNames)
+          ? parsed.zoneNames.filter((x): x is string => typeof x === 'string')
+          : [],
+      });
+    } catch {
+      // Ignore malformed native zone payloads
+    }
+  };
+  return () => {
+    delete window.__sfOnNativeZoneState;
+  };
+}
+
+export function reportNativeLocationFix(
+  lat: number,
+  lng: number,
+  accuracy: number
+): void {
+  const bridge = getBridge();
+  if (!bridge?.reportLocationFix) return;
+  try {
+    bridge.reportLocationFix(JSON.stringify({ lat, lng, accuracy }));
+  } catch {
+    // Ignore bridge call errors
+  }
 }
 
 export function hasNativeNotificationPermission(): boolean {

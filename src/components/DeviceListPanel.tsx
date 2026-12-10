@@ -398,7 +398,7 @@ export const DeviceListPanel: React.FC<DeviceListPanelProps> = ({
                           </span>
                         ) : matchingZones.length > 0 ? (
                           <span className="text-teal-700 dark:text-teal-400 font-medium">
-                            Na zona: {matchingZones[0].name}
+                            Na zona: {matchingZones[0].name} · GPS em economia
                           </span>
                         ) : dev.movementState === 'moving' ? (
                           <span className="text-blue-700 dark:text-blue-400 font-medium tabular-nums">

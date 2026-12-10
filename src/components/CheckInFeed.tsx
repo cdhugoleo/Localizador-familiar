@@ -120,6 +120,8 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
           {checkIns.map((item) => {
             const isAttention = item.type === 'attention';
             const isLocReq = item.type === 'location_request';
+            const isZone =
+              item.type === 'zone_entry' || item.type === 'zone_exit';
             return (
               <button
                 key={item.checkInId}
@@ -134,7 +136,7 @@ export const CheckInFeed: React.FC<CheckInFeedProps> = ({
                     className={`text-xs font-semibold ${
                       isAttention
                         ? 'text-red-700 dark:text-red-400'
-                        : isLocReq
+                        : isLocReq || isZone
                           ? 'text-teal-700 dark:text-teal-400'
                           : 'text-slate-900 dark:text-slate-100'
                     }`}

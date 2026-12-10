@@ -6,6 +6,7 @@ export type CheckInType =
   | 'checkin'
   | 'attention'
   | 'zone_entry'
+  | 'zone_exit'
   | 'location_request';
 
 export const BLUEPRINT_LIMITS = {

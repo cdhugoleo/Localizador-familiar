@@ -141,7 +141,7 @@ export async function showCheckInNotification(
   item: FamilyCheckIn,
   onFallbackClick?: () => void
 ): Promise<void> {
-  const isZone = item.type === 'zone_entry';
+  const isZone = item.type === 'zone_entry' || item.type === 'zone_exit';
   const title = isZone
     ? `Zona Segura · ${item.memberName}`
     : `Check-in · ${item.memberName}`;

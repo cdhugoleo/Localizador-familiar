@@ -116,6 +116,7 @@ async function startServer() {
       kind !== 'attention' &&
       kind !== 'checkin' &&
       kind !== 'zone_entry' &&
+      kind !== 'zone_exit' &&
       kind !== 'location_request'
     ) {
       res.status(400).json({ error: 'Tipo de notificação inválido.' });
@@ -164,7 +165,7 @@ async function startServer() {
       ? `URGENTE · Pedido de Socorro — ${memberName}`
       : isLocationRequest
         ? `Solicitação de Posição — ${memberName}`
-        : kind === 'zone_entry'
+        : kind === 'zone_entry' || kind === 'zone_exit'
           ? `Zona Segura · ${memberName}`
           : `Check-in · ${memberName}`;
 

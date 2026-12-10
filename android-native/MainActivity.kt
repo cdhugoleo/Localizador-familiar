@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
@@ -55,7 +56,7 @@ class MainActivity : BridgeActivity() {
         private const val KEY_OTA_DIR = "active_bundle_dir"
         private const val KEY_OTA_VERSION = "active_bundle_version"
         private const val KEY_OTA_NATIVE_VERSION = "active_bundle_native_version"
-        private const val NATIVE_VERSION = 7
+        private const val NATIVE_VERSION = 8
         private const val BRAND_BLUE_HEX = "#1D4ED8"
         private const val TEST_CHANNEL_ID = "sf_test_notifications"
     }
@@ -73,6 +74,13 @@ class MainActivity : BridgeActivity() {
 
     @Volatile
     private var pendingApkRemoteVer: String = ""
+
+    private val zoneStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BackgroundAlertEngine.ACTION_ZONE_STATE_CHANGED) return
+            deliverNativeZoneState(BackgroundAlertEngine.getNativeSafeZoneStateJson(this@MainActivity))
+        }
+    }
 
     private val requestRuntimePerms = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -144,6 +152,13 @@ class MainActivity : BridgeActivity() {
         // Expose bridge expected by src/lib/nativeAndroidBridge.ts
         webView?.addJavascriptInterface(NativeBridge(), "SegurancaFamiliarAndroid")
 
+        ContextCompat.registerReceiver(
+            this,
+            zoneStateReceiver,
+            IntentFilter(BackgroundAlertEngine.ACTION_ZONE_STATE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
         ensureRequiredPermissions()
         handleAuthReturnIntent(intent)
     }
@@ -201,6 +216,7 @@ class MainActivity : BridgeActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(zoneStateReceiver) }
         stopAuthLoopbackServer()
         httpExecutor.shutdownNow()
         super.onDestroy()
@@ -400,6 +416,16 @@ class MainActivity : BridgeActivity() {
         runOnUiThread {
             bridge?.webView?.evaluateJavascript(
                 "window.__sfOnNativeGoogleAuth && window.__sfOnNativeGoogleAuth($quoted);",
+                null
+            )
+        }
+    }
+
+    private fun deliverNativeZoneState(stateJson: String) {
+        val quoted = JSONObject.quote(stateJson)
+        runOnUiThread {
+            bridge?.webView?.evaluateJavascript(
+                "window.__sfOnNativeZoneState && window.__sfOnNativeZoneState($quoted);",
                 null
             )
         }
@@ -1142,12 +1168,48 @@ class MainActivity : BridgeActivity() {
         }
 
         @JavascriptInterface
+        fun getNativeSafeZoneState(): String {
+            return BackgroundAlertEngine.getNativeSafeZoneStateJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun reportLocationFix(payloadJson: String) {
+            val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
+            val lat = obj.optDouble("lat", Double.NaN)
+            val lng = obj.optDouble("lng", Double.NaN)
+            val accuracy = obj.optDouble("accuracy", 20.0)
+            if (!lat.isFinite() || !lng.isFinite()) return
+
+            httpExecutor.execute {
+                val cfg = BackgroundAlertEngine.readConfig(this@MainActivity) ?: return@execute
+                if (!cfg.optBoolean("sharingEnabled", true)) return@execute
+                val outcome = BackgroundAlertEngine.processLocationSample(
+                    this@MainActivity,
+                    cfg,
+                    lat,
+                    lng,
+                    accuracy,
+                    0,
+                    forceUpload = false,
+                    isTelemetryTick = false
+                )
+                if (outcome.zoneStateChanged) {
+                    BackgroundAlertEngine.notifyForegroundServiceZoneMode(this@MainActivity)
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun startBackgroundLocation(configJson: String) {
             getSharedPreferences(LocationForegroundService.PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(LocationForegroundService.KEY_CONFIG_JSON, configJson)
                 .putBoolean(LocationForegroundService.KEY_ENABLED, true)
                 .apply()
+
+            val cfg = runCatching { JSONObject(configJson) }.getOrNull()
+            BackgroundAlertEngine.reconcileZoneStateWithConfig(this@MainActivity, cfg)
+            BackgroundAlertEngine.syncGeofences(this@MainActivity, cfg)
 
             val svcIntent = Intent(this@MainActivity, LocationForegroundService::class.java)
             runCatching {
@@ -1165,6 +1227,7 @@ class MainActivity : BridgeActivity() {
         fun stopBackgroundLocation() {
             BackgroundAlertEngine.cancelScheduledAlarm(this@MainActivity)
             BackgroundAlertEngine.cancelWorkManager(this@MainActivity)
+            BackgroundAlertEngine.removeAllGeofences(this@MainActivity)
             val svcIntent = Intent(this@MainActivity, LocationForegroundService::class.java).apply {
                 action = LocationForegroundService.ACTION_STOP
             }

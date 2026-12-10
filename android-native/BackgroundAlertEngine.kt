@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.telephony.SmsManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
@@ -23,6 +24,8 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
+import com.google.android.gms.location.Geofence
+import com.google.android.gms.location.GeofencingRequest
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import org.json.JSONArray
@@ -30,11 +33,21 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.math.asin
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 object BackgroundAlertEngine {
 
@@ -49,6 +62,12 @@ object BackgroundAlertEngine {
     const val KEY_HAS_ACTIVE_DISTRESS = "has_active_distress"
     const val KEY_LAST_POLL_MS = "last_poll_ms"
     const val KEY_SILENCED_ALARM_ID = "silenced_alarm_id"
+    const val KEY_IN_SAFE_ZONE_ECONOMY = "in_safe_zone_economy"
+    const val KEY_LAST_ZONE_IDS = "last_safe_zone_ids"
+    const val KEY_ACTIVE_ZONE_NAMES = "active_safe_zone_names"
+    const val KEY_ZONE_SEEDED_CIRCLE = "zone_seeded_circle"
+
+    const val ACTION_ZONE_STATE_CHANGED = "com.segurancafamiliar.app.ZONE_STATE_CHANGED"
 
     const val ALARM_CHANNEL_ID = "sf_socorro_alarm_channel_v3"
     const val CHECKIN_CHANNEL_ID = "sf_family_checkins_channel"
@@ -56,8 +75,11 @@ object BackgroundAlertEngine {
     const val WORK_NAME = "sf_alert_check_work"
 
     private const val ALARM_REQUEST_CODE = 7101
+    private const val GEOFENCE_REQUEST_CODE = 7109
+    private const val EARTH_RADIUS_METERS = 6371000.0
     private val notifiedLock = Any()
     private val pollLock = Any()
+    private val zoneLock = Any()
     private val activeAlarmIds = HashSet<String>()
     private val respondedLocReqIds = HashSet<String>()
 
@@ -380,13 +402,623 @@ object BackgroundAlertEngine {
         }.getOrNull()
     }
 
+    data class SafeZoneItem(
+        val zoneId: String,
+        val name: String,
+        val lat: Double,
+        val lng: Double,
+        val radiusMeters: Double
+    )
+
+    data class ProcessLocationOutcome(
+        val inSafeZone: Boolean,
+        val zoneNames: List<String>,
+        val zoneStateChanged: Boolean,
+        val needsHighAccuracyExitCheck: Boolean
+    )
+
+    private data class ZoneEvaluationResult(
+        val inSafeZone: Boolean,
+        val nextZoneIds: List<String>,
+        val activeZones: List<SafeZoneItem>,
+        val enteredZones: List<SafeZoneItem>,
+        val exitedZones: List<SafeZoneItem>,
+        val isInitialSeed: Boolean,
+        val zoneStateChanged: Boolean,
+        val needsHighAccuracyExitCheck: Boolean
+    )
+
+    fun isResponsavelRole(roleLabel: String?): Boolean {
+        if (roleLabel.isNullOrBlank()) return false
+        val normalized = Normalizer.normalize(roleLabel, Normalizer.Form.NFD)
+            .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .lowercase(Locale.US)
+            .trim()
+            .replace(Regex("\\s+"), " ")
+        return normalized == "responsavel" || Regex("^responsavel(\\b|$)").containsMatchIn(normalized)
+    }
+
+    private fun calculateDistanceMeters(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLng = Math.toRadians(lng2 - lng1)
+        val radLat1 = Math.toRadians(lat1)
+        val radLat2 = Math.toRadians(lat2)
+        val sinDLat = sin(dLat / 2.0)
+        val sinDLng = sin(dLng / 2.0)
+        val h = sinDLat * sinDLat + cos(radLat1) * cos(radLat2) * sinDLng * sinDLng
+        return 2.0 * EARTH_RADIUS_METERS * asin(min(1.0, sqrt(h)))
+    }
+
+    private fun getSafeZoneExitRadiusMeters(radiusMeters: Double): Double {
+        val margin = (radiusMeters * 0.15).roundToLong().toDouble().coerceIn(35.0, 80.0)
+        return radiusMeters + margin
+    }
+
+    private fun parseSafeZones(cfg: JSONObject?): List<SafeZoneItem> {
+        val arr = cfg?.optJSONArray("safeZones") ?: return emptyList()
+        val list = ArrayList<SafeZoneItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val zoneId = item.optString("zoneId").trim()
+            val name = item.optString("name").trim().ifBlank { "Zona Segura" }
+            val lat = item.optDouble("lat", Double.NaN)
+            val lng = item.optDouble("lng", Double.NaN)
+            val radius = item.optDouble("radiusMeters", 150.0)
+            if (zoneId.isNotBlank() &&
+                lat.isFinite() && lat in -90.0..90.0 &&
+                lng.isFinite() && lng in -180.0..180.0
+            ) {
+                list.add(
+                    SafeZoneItem(
+                        zoneId = zoneId,
+                        name = name.take(50),
+                        lat = lat,
+                        lng = lng,
+                        radiusMeters = radius.coerceIn(50.0, 5000.0)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    private fun readStringListFromPrefs(context: Context, key: String): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+        val result = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i).trim()
+            if (v.isNotBlank()) result.add(v)
+        }
+        return result
+    }
+
+    fun isInSafeZoneEconomy(context: Context): Boolean {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_IN_SAFE_ZONE_ECONOMY, false)
+    }
+
+    fun getActiveSafeZoneNames(context: Context): List<String> {
+        return readStringListFromPrefs(context, KEY_ACTIVE_ZONE_NAMES)
+    }
+
+    fun getNativeSafeZoneStateJson(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val inSafeZone = prefs.getBoolean(KEY_IN_SAFE_ZONE_ECONOMY, false)
+        val zoneIds = readStringListFromPrefs(context, KEY_LAST_ZONE_IDS)
+        val zoneNames = readStringListFromPrefs(context, KEY_ACTIVE_ZONE_NAMES)
+        return JSONObject().apply {
+            put("inSafeZone", inSafeZone)
+            put("zoneIds", JSONArray(zoneIds))
+            put("zoneNames", JSONArray(zoneNames))
+        }.toString()
+    }
+
+    private fun broadcastZoneStateChanged(
+        context: Context,
+        inSafeZone: Boolean,
+        zoneIds: List<String>,
+        zoneNames: List<String>
+    ) {
+        val intent = Intent(ACTION_ZONE_STATE_CHANGED).apply {
+            setPackage(context.packageName)
+            putExtra("inSafeZone", inSafeZone)
+            putStringArrayListExtra("zoneIds", ArrayList(zoneIds))
+            putStringArrayListExtra("zoneNames", ArrayList(zoneNames))
+        }
+        runCatching { context.sendBroadcast(intent) }
+    }
+
+    fun reconcileZoneStateWithConfig(context: Context, cfg: JSONObject?) {
+        val zones = parseSafeZones(cfg)
+        val sharingEnabled = cfg?.optBoolean("sharingEnabled", true) ?: false
+        val changedPayload: Triple<Boolean, List<String>, List<String>>? = synchronized(zoneLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prevInSafe = prefs.getBoolean(KEY_IN_SAFE_ZONE_ECONOMY, false)
+            val prevIds = readStringListFromPrefs(context, KEY_LAST_ZONE_IDS)
+            if (!sharingEnabled || zones.isEmpty()) {
+                if (prevInSafe || prevIds.isNotEmpty()) {
+                    prefs.edit()
+                        .putBoolean(KEY_IN_SAFE_ZONE_ECONOMY, false)
+                        .putString(KEY_LAST_ZONE_IDS, "[]")
+                        .putString(KEY_ACTIVE_ZONE_NAMES, "[]")
+                        .apply()
+                    Triple(false, emptyList(), emptyList())
+                } else {
+                    null
+                }
+            } else {
+                val zoneById = zones.associateBy { it.zoneId }
+                val prunedIds = prevIds.filter { zoneById.containsKey(it) }
+                val prunedNames = prunedIds.mapNotNull { zoneById[it]?.name }
+                val nextInSafe = prunedIds.isNotEmpty()
+                if (prunedIds != prevIds || nextInSafe != prevInSafe) {
+                    prefs.edit()
+                        .putBoolean(KEY_IN_SAFE_ZONE_ECONOMY, nextInSafe)
+                        .putString(KEY_LAST_ZONE_IDS, JSONArray(prunedIds).toString())
+                        .putString(KEY_ACTIVE_ZONE_NAMES, JSONArray(prunedNames).toString())
+                        .apply()
+                    Triple(nextInSafe, prunedIds, prunedNames)
+                } else {
+                    null
+                }
+            }
+        }
+        if (changedPayload != null) {
+            broadcastZoneStateChanged(
+                context,
+                changedPayload.first,
+                changedPayload.second,
+                changedPayload.third
+            )
+        }
+    }
+
+    private fun getGeofencePendingIntent(context: Context): PendingIntent {
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            GEOFENCE_REQUEST_CODE,
+            Intent(context, GeofenceReceiver::class.java),
+            flags
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    fun syncGeofences(context: Context, cfg: JSONObject?) {
+        val client = LocationServices.getGeofencingClient(context)
+        val pi = getGeofencePendingIntent(context)
+        val sharingEnabled = cfg?.optBoolean("sharingEnabled", true) ?: false
+        val zones = parseSafeZones(cfg)
+        val hasFine = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        runCatching {
+            client.removeGeofences(pi).addOnCompleteListener {
+                if (!sharingEnabled || zones.isEmpty() || (!hasFine && !hasCoarse)) {
+                    return@addOnCompleteListener
+                }
+                val geofences = zones.take(90).map { zone ->
+                    Geofence.Builder()
+                        .setRequestId(zone.zoneId)
+                        .setCircularRegion(
+                            zone.lat,
+                            zone.lng,
+                            zone.radiusMeters.toFloat().coerceIn(50f, 5000f)
+                        )
+                        .setTransitionTypes(
+                            Geofence.GEOFENCE_TRANSITION_ENTER or Geofence.GEOFENCE_TRANSITION_EXIT
+                        )
+                        .setNotificationResponsiveness(15_000)
+                        .setExpirationDuration(Geofence.NEVER_EXPIRE)
+                        .build()
+                }
+                if (geofences.isEmpty()) return@addOnCompleteListener
+                val req = GeofencingRequest.Builder()
+                    .setInitialTrigger(
+                        GeofencingRequest.INITIAL_TRIGGER_ENTER or GeofencingRequest.INITIAL_TRIGGER_EXIT
+                    )
+                    .addGeofences(geofences)
+                    .build()
+                runCatching { client.addGeofences(req, pi) }
+            }
+        }
+    }
+
+    fun removeAllGeofences(context: Context) {
+        runCatching {
+            LocationServices.getGeofencingClient(context)
+                .removeGeofences(getGeofencePendingIntent(context))
+        }
+    }
+
+    fun notifyForegroundServiceZoneMode(context: Context) {
+        if (!isTrackingEnabled(context)) return
+        val intent = Intent(context, LocationForegroundService::class.java).apply {
+            action = LocationForegroundService.ACTION_SYNC_ZONE_MODE
+        }
+        val sent = runCatching {
+            if (LocationForegroundService.isRunning || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                context.startService(intent)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (!sent) {
+            tryEnsureForegroundServiceRunning(context)
+        }
+    }
+
+    private fun evaluateSafeZones(
+        context: Context,
+        cfg: JSONObject,
+        lat: Double,
+        lng: Double,
+        accuracy: Double
+    ): ZoneEvaluationResult {
+        val circleId = cfg.optString("circleId")
+        val zones = parseSafeZones(cfg)
+        val safeAccuracy = if (accuracy.isFinite() && accuracy >= 0.0) accuracy else 20.0
+
+        synchronized(zoneLock) {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val prevInSafe = prefs.getBoolean(KEY_IN_SAFE_ZONE_ECONOMY, false)
+            if (zones.isEmpty() || circleId.isBlank()) {
+                val changed = prevInSafe
+                if (prevInSafe) {
+                    prefs.edit()
+                        .putBoolean(KEY_IN_SAFE_ZONE_ECONOMY, false)
+                        .putString(KEY_LAST_ZONE_IDS, "[]")
+                        .putString(KEY_ACTIVE_ZONE_NAMES, "[]")
+                        .apply()
+                }
+                return ZoneEvaluationResult(
+                    inSafeZone = false,
+                    nextZoneIds = emptyList(),
+                    activeZones = emptyList(),
+                    enteredZones = emptyList(),
+                    exitedZones = emptyList(),
+                    isInitialSeed = false,
+                    zoneStateChanged = changed,
+                    needsHighAccuracyExitCheck = false
+                )
+            }
+
+            val seededCircle = prefs.getString(KEY_ZONE_SEEDED_CIRCLE, "") ?: ""
+            val isInitialSeed = seededCircle != circleId
+            val validIds = zones.map { it.zoneId }.toHashSet()
+            val prevIds = if (isInitialSeed) {
+                emptyList()
+            } else {
+                readStringListFromPrefs(context, KEY_LAST_ZONE_IDS).filter { validIds.contains(it) }
+            }
+            val prevSet = prevIds.toHashSet()
+
+            val activeZones = ArrayList<SafeZoneItem>()
+            val enteredZones = ArrayList<SafeZoneItem>()
+            val exitedZones = ArrayList<SafeZoneItem>()
+            var needsHighAccuracyExitCheck = false
+
+            for (zone in zones) {
+                val dist = calculateDistanceMeters(lat, lng, zone.lat, zone.lng)
+                val wasInside = prevSet.contains(zone.zoneId)
+                if (!wasInside) {
+                    val entryAccuracyLimit = max(200.0, zone.radiusMeters * 1.2)
+                    if (dist <= zone.radiusMeters && safeAccuracy <= entryAccuracyLimit) {
+                        activeZones.add(zone)
+                        enteredZones.add(zone)
+                    }
+                } else {
+                    val exitRadius = getSafeZoneExitRadiusMeters(zone.radiusMeters)
+                    val exitAccuracyLimit = max(150.0, zone.radiusMeters * 0.85)
+                    if (dist > exitRadius) {
+                        if (safeAccuracy <= exitAccuracyLimit) {
+                            exitedZones.add(zone)
+                        } else {
+                            activeZones.add(zone)
+                            needsHighAccuracyExitCheck = true
+                        }
+                    } else {
+                        activeZones.add(zone)
+                    }
+                }
+            }
+
+            val nextZoneIds = activeZones.map { it.zoneId }
+            val nextZoneNames = activeZones.map { it.name }
+            val nextInSafe = activeZones.isNotEmpty()
+            val zoneStateChanged =
+                (nextInSafe != prevInSafe) || (nextZoneIds != prevIds) || (isInitialSeed && nextInSafe)
+
+            prefs.edit()
+                .putString(KEY_ZONE_SEEDED_CIRCLE, circleId)
+                .putBoolean(KEY_IN_SAFE_ZONE_ECONOMY, nextInSafe)
+                .putString(KEY_LAST_ZONE_IDS, JSONArray(nextZoneIds).toString())
+                .putString(KEY_ACTIVE_ZONE_NAMES, JSONArray(nextZoneNames).toString())
+                .apply()
+
+            return ZoneEvaluationResult(
+                inSafeZone = nextInSafe,
+                nextZoneIds = nextZoneIds,
+                activeZones = activeZones,
+                enteredZones = if (isInitialSeed) emptyList() else enteredZones,
+                exitedZones = if (isInitialSeed) emptyList() else exitedZones,
+                isInitialSeed = isInitialSeed,
+                zoneStateChanged = zoneStateChanged,
+                needsHighAccuracyExitCheck = needsHighAccuracyExitCheck
+            )
+        }
+    }
+
+    private fun postFirestoreCommit(
+        context: Context,
+        cfg: JSONObject,
+        endpoint: String,
+        body: String
+    ): Boolean {
+        val idToken = cfg.optString("idToken")
+        if (idToken.isBlank()) return false
+
+        fun postWithToken(token: String): Int {
+            return runCatching {
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    doOutput = true
+                    setRequestProperty("Authorization", "Bearer $token")
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                }
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
+                val code = conn.responseCode
+                conn.disconnect()
+                code
+            }.getOrDefault(0)
+        }
+
+        var status = postWithToken(idToken)
+        if (status == 401) {
+            val renewed = refreshIdToken(context, cfg)
+            if (!renewed.isNullOrBlank()) {
+                status = postWithToken(renewed)
+            }
+        }
+        return status in 200..299
+    }
+
+    private fun createCheckInInFirestoreRest(
+        context: Context,
+        cfg: JSONObject,
+        type: String,
+        message: String,
+        lat: Double,
+        lng: Double
+    ) {
+        val projectId = cfg.optString("projectId")
+        val databaseId = cfg.optString("databaseId", "(default)")
+        val circleId = cfg.optString("circleId")
+        val uid = cfg.optString("uid")
+        val deviceId = cfg.optString("deviceId")
+        if (projectId.isBlank() || circleId.isBlank() || uid.isBlank() || deviceId.isBlank()) return
+
+        val invertedMs = (9999999999999L - System.currentTimeMillis()).coerceAtLeast(0L)
+            .toString()
+            .padStart(13, '0')
+        val randomSuffix = UUID.randomUUID().toString().replace("-", "").take(8)
+        val checkInId = "chk_${invertedMs}_$randomSuffix".take(120)
+
+        val cleanMemberName = cfg.optString("memberName").trim().ifBlank { "Familiar" }.take(50)
+        val cleanDeviceName = cfg.optString("deviceName").trim().ifBlank { "Celular" }.take(50)
+        val cleanMessage = message.trim().ifBlank { "Movimentação em zona segura" }.take(160)
+        val clampedLat = lat.coerceIn(-90.0, 90.0)
+        val clampedLng = lng.coerceIn(-180.0, 180.0)
+
+        val memberUidsSet = LinkedHashSet<String>()
+        memberUidsSet.add(uid)
+        val rawMembers = cfg.optJSONArray("memberUids")
+        if (rawMembers != null) {
+            for (i in 0 until rawMembers.length()) {
+                val mUid = rawMembers.optString(i).trim()
+                if (mUid.isNotBlank() && memberUidsSet.size < 15) {
+                    memberUidsSet.add(mUid)
+                }
+            }
+        }
+        val memberUidValues = JSONArray()
+        for (mUid in memberUidsSet) {
+            memberUidValues.put(JSONObject().put("stringValue", mUid))
+        }
+
+        val checkInDocPath =
+            "projects/$projectId/databases/$databaseId/documents/circles/$circleId/checkIns/$checkInId"
+        val checkInFields = JSONObject().apply {
+            put("checkInId", JSONObject().put("stringValue", checkInId))
+            put("circleId", JSONObject().put("stringValue", circleId))
+            put("authorUid", JSONObject().put("stringValue", uid))
+            put("deviceId", JSONObject().put("stringValue", deviceId))
+            put("memberName", JSONObject().put("stringValue", cleanMemberName))
+            put("deviceName", JSONObject().put("stringValue", cleanDeviceName))
+            put("type", JSONObject().put("stringValue", type))
+            put("message", JSONObject().put("stringValue", cleanMessage))
+            put("lat", JSONObject().put("doubleValue", clampedLat))
+            put("lng", JSONObject().put("doubleValue", clampedLng))
+            put("circleMemberUids", JSONObject().put("arrayValue", JSONObject().put("values", memberUidValues)))
+        }
+        val writeCheckIn = JSONObject().apply {
+            put("update", JSONObject().apply {
+                put("name", checkInDocPath)
+                put("fields", checkInFields)
+            })
+            put("currentDocument", JSONObject().put("exists", false))
+            put("updateTransforms", JSONArray().put(
+                JSONObject().apply {
+                    put("fieldPath", "createdAt")
+                    put("setToServerValue", "REQUEST_TIME")
+                }
+            ))
+        }
+
+        val circleDocPath =
+            "projects/$projectId/databases/$databaseId/documents/circles/$circleId"
+        val writeCircleMarker = JSONObject().apply {
+            put("update", JSONObject().apply {
+                put("name", circleDocPath)
+                put("fields", JSONObject().apply {
+                    put("lastCheckInId", JSONObject().put("stringValue", checkInId))
+                })
+            })
+            put("updateMask", JSONObject().put("fieldPaths", JSONArray(listOf("lastCheckInId"))))
+            put("updateTransforms", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("fieldPath", "lastCheckInAt")
+                    put("setToServerValue", "REQUEST_TIME")
+                })
+                put(JSONObject().apply {
+                    put("fieldPath", "updatedAt")
+                    put("setToServerValue", "REQUEST_TIME")
+                })
+            })
+        }
+
+        val endpoint =
+            "https://firestore.googleapis.com/v1/projects/$projectId/databases/$databaseId/documents:commit"
+        val body = JSONObject().put(
+            "writes",
+            JSONArray().apply {
+                put(writeCheckIn)
+                put(writeCircleMarker)
+            }
+        ).toString()
+        postFirestoreCommit(context, cfg, endpoint, body)
+    }
+
+    private fun sendZoneSmsIfPermitted(
+        context: Context,
+        cfg: JSONObject,
+        senderName: String,
+        message: String,
+        lat: Double,
+        lng: Double
+    ) {
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.SEND_SMS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val phonesArr = cfg.optJSONArray("circlePhones") ?: return
+        if (phonesArr.length() == 0) return
+
+        val smsManager: SmsManager? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(SmsManager::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            SmsManager.getDefault()
+        }
+        if (smsManager == null) return
+
+        val uniquePhones = LinkedHashSet<String>()
+        for (i in 0 until phonesArr.length()) {
+            val raw = phonesArr.optString(i).trim()
+            val hasPlus = raw.startsWith("+")
+            val digitsOnly = raw.replace(Regex("[^0-9]"), "")
+            if (digitsOnly.length in 8..18) {
+                val normalized = if (hasPlus) "+$digitsOnly" else digitsOnly
+                uniquePhones.add(normalized)
+            }
+        }
+        if (uniquePhones.isEmpty()) return
+
+        val mapUrl = String.format(Locale.US, "https://maps.google.com/?q=%.5f,%.5f", lat, lng)
+        val smsBody = "[SF-ZONA] ${senderName.trim().ifBlank { "Familiar" }}: $message Local: $mapUrl"
+
+        for (phone in uniquePhones) {
+            runCatching {
+                val parts = smsManager.divideMessage(smsBody)
+                if (parts.size > 1) {
+                    smsManager.sendMultipartTextMessage(phone, null, parts, null, null)
+                } else {
+                    smsManager.sendTextMessage(phone, null, smsBody, null, null)
+                }
+            }
+        }
+    }
+
+    fun processLocationSample(
+        context: Context,
+        cfg: JSONObject,
+        lat: Double,
+        lng: Double,
+        accuracy: Double,
+        speedKmh: Int,
+        forceUpload: Boolean = false,
+        isTelemetryTick: Boolean = true
+    ): ProcessLocationOutcome {
+        val eval = evaluateSafeZones(context, cfg, lat, lng, accuracy)
+        val activeZoneNames = eval.activeZones.map { it.name }
+
+        if (eval.zoneStateChanged) {
+            broadcastZoneStateChanged(context, eval.inSafeZone, eval.nextZoneIds, activeZoneNames)
+        }
+
+        val shouldUploadTelemetry = forceUpload || eval.zoneStateChanged || !eval.inSafeZone
+        if (shouldUploadTelemetry) {
+            val labelOverride = when {
+                eval.inSafeZone -> {
+                    val namesJoined = activeZoneNames.joinToString(", ").ifBlank { "Zona Segura" }
+                    "Na zona segura ($namesJoined) · GPS em economia".take(140)
+                }
+                eval.exitedZones.isNotEmpty() -> "GPS reativado ao sair da zona segura"
+                else -> null
+            }
+            val effectiveSpeed = if (eval.inSafeZone && isTelemetryTick) 0 else speedKmh
+            uploadTelemetry(context, cfg, lat, lng, accuracy, effectiveSpeed, labelOverride)
+        }
+
+        val roleLabel = cfg.optString("roleLabel")
+        val memberName = cfg.optString("memberName").trim().ifBlank { "Familiar" }
+        if (!eval.isInitialSeed && !isResponsavelRole(roleLabel)) {
+            for (zone in eval.enteredZones) {
+                val msg = "Entrou na zona segura: ${zone.name}"
+                createCheckInInFirestoreRest(context, cfg, "zone_entry", msg, lat, lng)
+                sendZoneSmsIfPermitted(context, cfg, memberName, msg, lat, lng)
+            }
+            for (zone in eval.exitedZones) {
+                val msg = "Saiu da zona segura: ${zone.name}"
+                createCheckInInFirestoreRest(context, cfg, "zone_exit", msg, lat, lng)
+                sendZoneSmsIfPermitted(context, cfg, memberName, msg, lat, lng)
+            }
+        }
+
+        return ProcessLocationOutcome(
+            inSafeZone = eval.inSafeZone,
+            zoneNames = activeZoneNames,
+            zoneStateChanged = eval.zoneStateChanged,
+            needsHighAccuracyExitCheck = eval.needsHighAccuracyExitCheck
+        )
+    }
+
     fun uploadTelemetry(
         context: Context,
         cfg: JSONObject,
         lat: Double,
         lng: Double,
         accuracy: Double,
-        speedKmh: Int
+        speedKmh: Int,
+        addressLabelOverride: String? = null
     ) {
         val projectId = cfg.optString("projectId")
         val databaseId = cfg.optString("databaseId", "(default)")
@@ -398,20 +1030,26 @@ object BackgroundAlertEngine {
         val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         val batteryLevel = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.coerceIn(0, 100) ?: 100
         val isCharging = bm?.isCharging ?: false
-        val movementState = if (speedKmh >= 3) "moving" else "stationary"
+        val clampedSpeed = speedKmh.coerceIn(0, 500)
+        val clampedAccuracy = accuracy.coerceIn(0.0, 100000.0)
+        val clampedLat = lat.coerceIn(-90.0, 90.0)
+        val clampedLng = lng.coerceIn(-180.0, 180.0)
+        val movementState = if (clampedSpeed >= 3) "moving" else "stationary"
+        val label = (addressLabelOverride?.takeIf { it.isNotBlank() }
+            ?: "Atualização em tempo real (App Android)").take(140)
 
         val docPath = "projects/$projectId/databases/$databaseId/documents/circles/$circleId/members/$deviceId"
         val endpoint = "https://firestore.googleapis.com/v1/projects/$projectId/databases/$databaseId/documents:commit"
 
         val fields = JSONObject().apply {
-            put("lat", JSONObject().put("doubleValue", lat))
-            put("lng", JSONObject().put("doubleValue", lng))
-            put("accuracy", JSONObject().put("doubleValue", accuracy))
+            put("lat", JSONObject().put("doubleValue", clampedLat))
+            put("lng", JSONObject().put("doubleValue", clampedLng))
+            put("accuracy", JSONObject().put("doubleValue", clampedAccuracy))
             put("batteryLevel", JSONObject().put("integerValue", batteryLevel.toString()))
             put("isCharging", JSONObject().put("booleanValue", isCharging))
-            put("speedKmh", JSONObject().put("integerValue", speedKmh.toString()))
+            put("speedKmh", JSONObject().put("integerValue", clampedSpeed.toString()))
             put("movementState", JSONObject().put("stringValue", movementState))
-            put("addressLabel", JSONObject().put("stringValue", "Atualização em tempo real (App Android)"))
+            put("addressLabel", JSONObject().put("stringValue", label))
             put("sharingEnabled", JSONObject().put("booleanValue", true))
         }
 
@@ -433,30 +1071,7 @@ object BackgroundAlertEngine {
         }
 
         val body = JSONObject().put("writes", JSONArray().put(writeObj)).toString()
-        fun postWithToken(token: String): Int {
-            return runCatching {
-                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 8000
-                    readTimeout = 8000
-                    doOutput = true
-                    setRequestProperty("Authorization", "Bearer $token")
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                }
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body) }
-                val code = conn.responseCode
-                conn.disconnect()
-                code
-            }.getOrDefault(0)
-        }
-
-        val status = postWithToken(idToken)
-        if (status == 401) {
-            val renewed = refreshIdToken(context, cfg)
-            if (!renewed.isNullOrBlank()) {
-                postWithToken(renewed)
-            }
-        }
+        postFirestoreCommit(context, cfg, endpoint, body)
     }
 
     @SuppressLint("MissingPermission")
@@ -720,12 +1335,12 @@ object BackgroundAlertEngine {
                             }
                         }
                     }
-                } else if ((type == "checkin" || type == "zone_entry") && ageMs < 30 * 60 * 1000L) {
+                } else if ((type == "checkin" || type == "zone_entry" || type == "zone_exit") && ageMs < 30 * 60 * 1000L) {
                     if (!markAndCheckEventNotified(context, checkInId)) {
                         val memberName = fields.optJSONObject("memberName")?.optString("stringValue") ?: "Familiar"
                         val deviceName = fields.optJSONObject("deviceName")?.optString("stringValue") ?: "Celular"
                         val message = fields.optJSONObject("message")?.optString("stringValue") ?: "Check-in registrado"
-                        val title = if (type == "zone_entry") {
+                        val title = if (type == "zone_entry" || type == "zone_exit") {
                             "Zona Segura · $memberName"
                         } else {
                             "Check-in · $memberName"

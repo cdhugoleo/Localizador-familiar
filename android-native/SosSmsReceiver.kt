@@ -27,7 +27,8 @@ class SosSmsReceiver : BroadcastReceiver() {
 
         val isSos = fullBody.contains("[SF-SOCORRO]", ignoreCase = true)
         val isCheckIn = !isSos && fullBody.contains("[SF-CHECKIN]", ignoreCase = true)
-        if (!isSos && !isCheckIn) return
+        val isZoneAlert = !isSos && !isCheckIn && fullBody.contains("[SF-ZONA]", ignoreCase = true)
+        if (!isSos && !isCheckIn && !isZoneAlert) return
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = runCatching {
@@ -99,6 +100,27 @@ class SosSmsReceiver : BroadcastReceiver() {
                     context,
                     dedupeKey,
                     "Check-in · $parsedSenderName",
+                    cleanBody
+                )
+            } else if (isZoneAlert) {
+                val afterTag = fullBody
+                    .replace(Regex("\\[SF-ZONA\\]", RegexOption.IGNORE_CASE), "")
+                    .trim()
+                val colonIdx = afterTag.indexOf(':')
+                val parsedSenderName = if (colonIdx in 1..40 && !afterTag.substring(0, colonIdx).contains("http")) {
+                    afterTag.substring(0, colonIdx).trim()
+                } else {
+                    sender.ifBlank { "Familiar" }
+                }
+                val cleanBody = if (colonIdx in 1..40 && !afterTag.substring(0, colonIdx).contains("http")) {
+                    afterTag.substring(colonIdx + 1).trim().ifBlank { "Movimentação em zona segura." }
+                } else {
+                    afterTag.ifBlank { "Movimentação em zona segura." }
+                }
+                BackgroundAlertEngine.postFamilyNotification(
+                    context,
+                    dedupeKey,
+                    "Zona Segura · $parsedSenderName",
                     cleanBody
                 )
             }

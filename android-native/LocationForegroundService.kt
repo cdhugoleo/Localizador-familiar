@@ -15,6 +15,7 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.VibrationEffect
@@ -32,6 +33,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 class LocationForegroundService : Service() {
 
@@ -47,8 +49,12 @@ class LocationForegroundService : Service() {
         const val ACTION_STOP = "com.segurancafamiliar.app.STOP_TRACKING"
         const val ACTION_REFRESH_TOKEN = "com.segurancafamiliar.app.REFRESH_TOKEN"
         const val ACTION_STOP_FALLBACK_ALARM = "com.segurancafamiliar.app.STOP_FALLBACK_ALARM"
+        const val ACTION_SYNC_ZONE_MODE = "com.segurancafamiliar.app.SYNC_ZONE_MODE"
         const val EXTRA_TOKEN = "id_token"
         const val FALLBACK_ALARM_NOTIF_ID = 9111
+
+        @Volatile
+        var isRunning: Boolean = false
 
         fun ensureCheckInChannel(context: Context) {
             BackgroundAlertEngine.ensureCheckInChannel(context)
@@ -60,15 +66,18 @@ class LocationForegroundService : Service() {
     }
 
     private lateinit var fusedClient: FusedLocationProviderClient
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val pollScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
     private var pollFuture: ScheduledFuture<*>? = null
     private var locationCallback: LocationCallback? = null
+    private var currentLocationMode: String = ""
     private var fallbackAlarmPlayer: MediaPlayer? = null
     private var fallbackVibrator: Vibrator? = null
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         fusedClient = LocationServices.getFusedLocationProviderClient(this)
         ensureChannel()
         BackgroundAlertEngine.ensureCheckInChannel(this)
@@ -76,15 +85,18 @@ class LocationForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        isRunning = true
         when (intent?.action) {
             ACTION_STOP -> {
                 stopFallbackDistressAlarm()
+                BackgroundAlertEngine.removeAllGeofences(this)
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putBoolean(KEY_ENABLED, false)
                     .apply()
                 BackgroundAlertEngine.cancelScheduledAlarm(this)
                 BackgroundAlertEngine.cancelWorkManager(this)
+                currentLocationMode = "off"
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -103,20 +115,30 @@ class LocationForegroundService : Service() {
                     BackgroundAlertEngine.updateAuthTokens(this, newToken)
                 }
             }
+            ACTION_SYNC_ZONE_MODE -> {
+                syncZoneModeUiAndUpdates()
+                return START_STICKY
+            }
         }
 
         val cfg = BackgroundAlertEngine.readConfig(this)
+        BackgroundAlertEngine.reconcileZoneStateWithConfig(this, cfg)
+        BackgroundAlertEngine.syncGeofences(this, cfg)
+
         val sharingEnabled = cfg?.optBoolean("sharingEnabled", true) ?: true
         val hasLocPerm = hasLocationPermission()
+        val inSafeZone = BackgroundAlertEngine.isInSafeZoneEconomy(this)
+        val zoneNames = BackgroundAlertEngine.getActiveSafeZoneNames(this)
 
-        val notif = buildForegroundNotification(sharingEnabled)
+        val notif = buildForegroundNotification(sharingEnabled, inSafeZone, zoneNames)
         startForegroundSafely(notif, hasLocPerm && sharingEnabled)
 
         if (hasLocPerm && sharingEnabled) {
-            startFusedUpdates()
+            startFusedUpdates(forceRestart = true)
         } else {
             locationCallback?.let { runCatching { fusedClient.removeLocationUpdates(it) } }
             locationCallback = null
+            currentLocationMode = "off"
         }
 
         startAlertPolling()
@@ -170,38 +192,109 @@ class LocationForegroundService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startFusedUpdates() {
-        locationCallback?.let { runCatching { fusedClient.removeLocationUpdates(it) } }
-
+    private fun startFusedUpdates(forceRestart: Boolean = false) {
         val cfg = BackgroundAlertEngine.readConfig(this) ?: return
-        val intervalMs = cfg.optLong("intervalMs", 60_000L).coerceAtLeast(15_000L)
+        val inSafeZone = BackgroundAlertEngine.isInSafeZoneEconomy(this)
+        val desiredMode = if (inSafeZone) "low_power" else "high"
+        if (!forceRestart && currentLocationMode == desiredMode && locationCallback != null) {
+            return
+        }
 
-        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
-            .setMinUpdateIntervalMillis((intervalMs / 2L).coerceAtLeast(10_000L))
-            .setMaxUpdateDelayMillis(intervalMs)
-            .build()
+        locationCallback?.let { runCatching { fusedClient.removeLocationUpdates(it) } }
+        currentLocationMode = desiredMode
+
+        val intervalMs = cfg.optLong("intervalMs", 60_000L).coerceAtLeast(15_000L)
+        val req = if (inSafeZone) {
+            LocationRequest.Builder(Priority.PRIORITY_LOW_POWER, 90_000L)
+                .setMinUpdateIntervalMillis(45_000L)
+                .setMinUpdateDistanceMeters(40f)
+                .setMaxUpdateDelayMillis(120_000L)
+                .build()
+        } else {
+            LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+                .setMinUpdateIntervalMillis((intervalMs / 2L).coerceAtLeast(10_000L))
+                .setMaxUpdateDelayMillis(intervalMs)
+                .build()
+        }
 
         val cb = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
                 val activeCfg = BackgroundAlertEngine.readConfig(this@LocationForegroundService) ?: return
                 if (!activeCfg.optBoolean("sharingEnabled", true)) return
-                val speedKmh = if (loc.hasSpeed()) Math.round(loc.speed * 3.6f) else 0
+                val speedKmh = if (loc.hasSpeed()) (loc.speed * 3.6f).roundToInt() else 0
                 ioExecutor.execute {
-                    BackgroundAlertEngine.uploadTelemetry(
+                    val outcome = BackgroundAlertEngine.processLocationSample(
                         this@LocationForegroundService,
                         activeCfg,
                         loc.latitude,
                         loc.longitude,
                         loc.accuracy.toDouble(),
-                        speedKmh
+                        speedKmh,
+                        forceUpload = false,
+                        isTelemetryTick = true
                     )
+
+                    if (outcome.needsHighAccuracyExitCheck && hasLocationPermission()) {
+                        runCatching {
+                            fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                                .addOnSuccessListener { fineLoc ->
+                                    if (fineLoc != null) {
+                                        val fineSpeed = if (fineLoc.hasSpeed()) (fineLoc.speed * 3.6f).roundToInt() else 0
+                                        ioExecutor.execute {
+                                            val fineOutcome = BackgroundAlertEngine.processLocationSample(
+                                                this@LocationForegroundService,
+                                                activeCfg,
+                                                fineLoc.latitude,
+                                                fineLoc.longitude,
+                                                fineLoc.accuracy.toDouble(),
+                                                fineSpeed,
+                                                forceUpload = false,
+                                                isTelemetryTick = true
+                                            )
+                                            if (fineOutcome.zoneStateChanged ||
+                                                (if (fineOutcome.inSafeZone) "low_power" else "high") != currentLocationMode
+                                            ) {
+                                                mainHandler.post { syncZoneModeUiAndUpdates() }
+                                            }
+                                        }
+                                    }
+                                }
+                        }
+                    }
+
+                    val targetMode = if (outcome.inSafeZone) "low_power" else "high"
+                    if (outcome.zoneStateChanged || targetMode != currentLocationMode) {
+                        mainHandler.post { syncZoneModeUiAndUpdates() }
+                    }
                 }
             }
         }
         locationCallback = cb
         runCatching {
             fusedClient.requestLocationUpdates(req, cb, Looper.getMainLooper())
+        }
+    }
+
+    private fun syncZoneModeUiAndUpdates() {
+        val cfg = BackgroundAlertEngine.readConfig(this)
+        val sharingEnabled = cfg?.optBoolean("sharingEnabled", true) ?: true
+        val hasLocPerm = hasLocationPermission()
+        val inSafeZone = BackgroundAlertEngine.isInSafeZoneEconomy(this)
+        val zoneNames = BackgroundAlertEngine.getActiveSafeZoneNames(this)
+
+        val notif = buildForegroundNotification(sharingEnabled, inSafeZone, zoneNames)
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.notify(NOTIF_ID, notif)
+        }
+
+        if (hasLocPerm && sharingEnabled) {
+            startFusedUpdates(forceRestart = false)
+        } else {
+            locationCallback?.let { runCatching { fusedClient.removeLocationUpdates(it) } }
+            locationCallback = null
+            currentLocationMode = "off"
         }
     }
 
@@ -322,17 +415,24 @@ class LocationForegroundService : Service() {
         }
     }
 
-    private fun buildForegroundNotification(sharingEnabled: Boolean): Notification {
+    private fun buildForegroundNotification(
+        sharingEnabled: Boolean,
+        inSafeZone: Boolean = false,
+        zoneNames: List<String> = emptyList()
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val text = if (sharingEnabled) {
-            "Compartilhando posição e monitorando pedidos de socorro e check-ins."
-        } else {
-            "Monitorando pedidos de socorro e check-ins da família (GPS pausado)."
+        val text = when {
+            !sharingEnabled -> "Monitorando pedidos de socorro e check-ins da família (GPS pausado)."
+            inSafeZone -> {
+                val namesText = zoneNames.joinToString(", ").ifBlank { "Zona Segura" }
+                "Em Zona Segura ($namesText) — GPS em economia (religa ao sair)."
+            }
+            else -> "Compartilhando posição e monitorando pedidos de socorro e check-ins."
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Segurança Familiar ativa")
@@ -352,6 +452,7 @@ class LocationForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         stopFallbackDistressAlarm()
         pollFuture?.cancel(true)
         runCatching { pollScheduler.shutdownNow() }

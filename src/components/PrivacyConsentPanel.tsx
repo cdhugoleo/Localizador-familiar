@@ -19,7 +19,7 @@ import {
 } from 'lucide-react';
 import type { AppTheme } from '../hooks/useTheme';
 import { previewDistressSound } from '../lib/distressAudio';
-import { AVATAR_PALETTE, formatPhoneDisplay } from '../lib/geo';
+import { AVATAR_PALETTE, formatPhoneDisplay, isResponsavelRole } from '../lib/geo';
 import {
   DAILY_MAP_QUOTA_LIMIT,
   getLocalMapUsage,
@@ -70,6 +70,8 @@ interface PrivacyConsentPanelProps {
   onRequestNotifications: () => Promise<void>;
   onOpenNotifGuide: () => void;
   quotaExceeded: boolean;
+  inSafeZoneEconomy?: boolean;
+  activeSafeZoneNames?: string[];
 }
 
 export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
@@ -91,7 +93,10 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
   onRequestNotifications,
   onOpenNotifGuide,
   quotaExceeded,
+  inSafeZoneEconomy = false,
+  activeSafeZoneNames = [],
 }) => {
+  const isResponsavel = isResponsavelRole(myDevice?.roleLabel);
   const [copied, setCopied] = useState(false);
   const [displayName, setDisplayName] = useState(myDevice?.displayName ?? '');
   const [roleLabel, setRoleLabel] = useState(myDevice?.roleLabel ?? '');
@@ -427,10 +432,21 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
               Compartilhar localização em tempo real
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              {sharingEnabled
-                ? 'Atualiza automaticamente ao se mover e a cada 1 minuto enquanto o aplicativo estiver aberto ou ativo em segundo plano.'
-                : 'Compartilhamento pausado. Sua localização em tempo real não está sendo transmitida.'}
+              {!sharingEnabled
+                ? 'Compartilhamento pausado. Sua localização em tempo real não está sendo transmitida.'
+                : inSafeZoneEconomy
+                  ? `GPS em economia automática dentro de ${
+                      activeSafeZoneNames.length > 0
+                        ? activeSafeZoneNames.join(', ')
+                        : 'Zona Segura'
+                    }. Será reativado sozinho ao sair da área.`
+                  : 'Atualiza automaticamente ao se mover e a cada 1 minuto fora de zonas seguras; dentro de zonas seguras o GPS desliga sozinho e religa ao sair.'}
             </p>
+            {sharingEnabled && isResponsavel && (
+              <p className="text-[11px] text-teal-800 dark:text-teal-300 bg-teal-50 dark:bg-teal-950/45 border border-teal-200 dark:border-teal-900 rounded-lg px-2.5 py-1.5 leading-relaxed">
+                Vínculo Responsável: seu GPS economiza bateria dentro de zonas seguras, sem enviar avisos de entrada ou saída para o círculo. Os demais vínculos continuam notificando por alerta e SMS.
+              </p>
+            )}
           </div>
           <button
             type="button"
@@ -509,8 +525,10 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
 
             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
               {isNativeApk
-                ? 'Modo aplicativo Android ativo: a localização continua sendo enviada em segundo plano a cada 1 minuto mesmo com a tela bloqueada ou outro app aberto.'
-                : 'Importante: navegadores e PWAs no Android e iPhone bloqueiam a leitura do GPS quando o aplicativo é fechado ou suspenso pelo sistema. Para atualizações automáticas a cada 1 minuto, mantenha o app aberto (ou ative "Manter tela ativa" acima); se estiver fechado, tocar na notificação "Solicitar posição" abre o app e envia na hora.'}
+                ? inSafeZoneEconomy
+                  ? 'Modo aplicativo Android em economia: o GPS contínuo foi desligado automaticamente dentro da zona segura e será reativado sozinho assim que você sair dela.'
+                  : 'Modo aplicativo Android ativo: fora de zonas seguras a localização envia a cada 1 minuto mesmo com a tela bloqueada; ao entrar em uma zona segura, o GPS desliga sozinho e religa ao sair.'
+                : 'Importante: dentro de zonas seguras o GPS contínuo entra em economia automática e religa ao sair enquanto o app estiver ativo. Para atualizações contínuas com o app fechado no celular, use a versão APK Android.'}
             </p>
           </div>
         )}
@@ -719,7 +737,7 @@ export const PrivacyConsentPanel: React.FC<PrivacyConsentPanelProps> = ({
           </div>
 
           <p className="text-[11px] text-slate-600 dark:text-slate-300 font-mono">
-            Nativo Android v{nativeVersionInfo?.nativeVersion ?? 7}
+            Nativo Android v{nativeVersionInfo?.nativeVersion ?? 8}
             {nativeVersionInfo?.otaActive ? ' · Pacote direto ativo' : ''}
           </p>
 

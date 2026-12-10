@@ -44,6 +44,7 @@ for (const ktFile of [
   'AlertPollReceiver.kt',
   'AlertCheckWorker.kt',
   'SosSmsReceiver.kt',
+  'GeofenceReceiver.kt',
 ]) {
   fs.copyFileSync(
     path.join(root, 'android-native', ktFile),
@@ -247,6 +248,16 @@ if (!manifest.includes('SosSmsReceiver')) {
         </receiver>
     </application>`;
   manifest = manifest.replace('</application>', smsReceiverBlock);
+}
+
+if (!manifest.includes('GeofenceReceiver')) {
+  const geofenceReceiverBlock = `
+        <receiver
+            android:name=".GeofenceReceiver"
+            android:enabled="true"
+            android:exported="false" />
+    </application>`;
+  manifest = manifest.replace('</application>', geofenceReceiverBlock);
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');

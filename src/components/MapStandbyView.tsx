@@ -233,7 +233,7 @@ export const MapStandbyView: React.FC<MapStandbyViewProps> = ({
                         {!device.sharingEnabled
                           ? 'Compartilhamento pausado'
                           : matchingZones.length > 0
-                            ? `Na zona: ${matchingZones.map((z) => z.name).join(', ')}`
+                            ? `Na zona: ${matchingZones.map((z) => z.name).join(', ')} · GPS em economia`
                             : device.movementState === 'moving'
                               ? `Em movimento · ${Math.round(device.speedKmh)} km/h`
                               : 'Fora das zonas seguras'}

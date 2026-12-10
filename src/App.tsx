@@ -74,15 +74,19 @@ import {
   showUrgentDistressNotification,
 } from './lib/notifications';
 import {
+  getNativeAppVersionInfo,
+  getNativeSafeZoneState,
   hasNativeSmsPermission,
   isRunningInsideNativeAndroidApk,
   refreshNativeAndroidAuthToken,
+  reportNativeLocationFix,
   requestNativeSmsPermission,
   sendNativeCircleSms,
   startNativeApkGoogleLogin,
   startNativeDistressAlarm,
   stopNativeDistressAlarm,
   subscribeNativeLocationUpdates,
+  subscribeNativeZoneState,
   syncNativeBackgroundLocation,
 } from './lib/nativeAndroidBridge';
 import { registerDeviceWebPush } from './lib/webPushClient';
@@ -96,12 +100,14 @@ import {
 import {
   buildGoogleMapsLocationUrl,
   calculateDistanceMeters,
+  computeNextSafeZoneState,
   DEFAULT_BRAZIL_CENTER,
   formatCoords,
   formatRelativeTime,
   type GeoFixResult,
   getBestCurrentPosition,
-  getMatchingSafeZones,
+  getSafeZoneExitRadiusMeters,
+  isResponsavelRole,
   sanitizePhoneNumber,
 } from './lib/geo';
 import {
@@ -154,6 +160,27 @@ function savePersistedSeenEvents(storageKey: string, ids: Set<string>): void {
   try {
     const recent = Array.from(ids).slice(-160);
     window.localStorage.setItem(storageKey, JSON.stringify(recent));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadPersistedZoneIds(storageKey: string): string[] | null {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedZoneIds(storageKey: string, zoneIds: string[]): void {
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(zoneIds));
   } catch {
     // Ignore storage quota errors
   }
@@ -259,8 +286,41 @@ export default function App() {
     };
   } | null>(null);
   const lastZoneIdsRef = useRef<string[]>([]);
+  const zoneSeededKeyRef = useRef<string>('');
+  const [nativeZoneState, setNativeZoneState] = useState<{
+    inSafeZone: boolean;
+    zoneIds: string[];
+    zoneNames: string[];
+  }>(
+    () =>
+      getNativeSafeZoneState() ?? {
+        inSafeZone: false,
+        zoneIds: [],
+        zoneNames: [],
+      }
+  );
+  const [webZoneEconomy, setWebZoneEconomy] = useState<{
+    inSafeZone: boolean;
+    zoneNames: string[];
+  }>({
+    inSafeZone: false,
+    zoneNames: [],
+  });
+  const nativeHandlesSafeZones =
+    isRunningInsideNativeAndroidApk() &&
+    (getNativeAppVersionInfo()?.nativeVersion ?? 0) >= 8;
+  const inSafeZoneEconomy = nativeHandlesSafeZones
+    ? nativeZoneState.inSafeZone
+    : webZoneEconomy.inSafeZone;
+  const activeSafeZoneNames = nativeHandlesSafeZones
+    ? nativeZoneState.zoneNames
+    : webZoneEconomy.zoneNames;
+  const inSafeZoneEconomyRef = useRef(false);
+  inSafeZoneEconomyRef.current = inSafeZoneEconomy;
+
   const circleRef = useRef<FamilyCircle | null>(null);
   const myDeviceRef = useRef<FamilyDevice | null>(null);
+  const devicesRef = useRef<FamilyDevice[]>([]);
   const safeZonesRef = useRef<SafeZone[]>([]);
   const extraMemberUidsRef = useRef<string[]>([]);
   const userRef = useRef<User | null>(null);
@@ -579,7 +639,9 @@ export default function App() {
         const recentCheckIns = unseenOnBoot.filter(
           (item) =>
             item.authorUid !== user.uid &&
-            (item.type === 'checkin' || item.type === 'zone_entry') &&
+            (item.type === 'checkin' ||
+              item.type === 'zone_entry' ||
+              item.type === 'zone_exit') &&
             (!item.createdAt?.toMillis ||
               now - item.createdAt.toMillis() < bootWindowMs)
         );
@@ -632,7 +694,9 @@ export default function App() {
 
       const checkInIncoming = fromOthers.filter(
         (item) =>
-          (item.type === 'checkin' || item.type === 'zone_entry') &&
+          (item.type === 'checkin' ||
+            item.type === 'zone_entry' ||
+            item.type === 'zone_exit') &&
           (!item.createdAt?.toMillis ||
             now - item.createdAt.toMillis() < CHECKIN_LIVE_WINDOW_MS)
       );
@@ -850,6 +914,39 @@ export default function App() {
     [devices]
   );
 
+  const nativeZonesPayload = useMemo(
+    () =>
+      safeZones.map((z) => ({
+        zoneId: z.zoneId,
+        name: z.name,
+        lat: z.lat,
+        lng: z.lng,
+        radiusMeters: z.radiusMeters,
+      })),
+    [safeZones]
+  );
+
+  const nativeZonesSignature = useMemo(
+    () => JSON.stringify(nativeZonesPayload),
+    [nativeZonesPayload]
+  );
+
+  const nativeCirclePhones = useMemo(() => {
+    const myId = myDevice?.deviceId || user?.uid;
+    const myPhone = sanitizePhoneNumber(myDevice?.phoneNumber ?? '');
+    return Array.from(
+      new Set(
+        devices
+          .filter((d) => !d.isSimulated && d.deviceId !== myId)
+          .map((d) => sanitizePhoneNumber(d.phoneNumber ?? ''))
+          .filter((p) => Boolean(p) && p !== myPhone)
+      )
+    );
+  }, [devices, myDevice?.deviceId, myDevice?.phoneNumber, user?.uid]);
+
+  const nativeCirclePhonesKey = nativeCirclePhones.join(',');
+  const circleMemberExtraUidsKey = circleMemberExtraUids.join(',');
+
   // Sync Firebase ID token and circle config with native Android APK Foreground Service
   useEffect(() => {
     const syncNativeService = async (activeUser: User | null) => {
@@ -869,6 +966,7 @@ export default function App() {
             activeUser.displayName ||
             'Familiar',
           deviceName: myDevice?.deviceName || 'Celular',
+          roleLabel: myDevice?.roleLabel || 'Membro',
           projectId: firebaseConfig.projectId,
           databaseId: firebaseConfig.firestoreDatabaseId,
           apiKey: firebaseConfig.apiKey,
@@ -876,6 +974,9 @@ export default function App() {
           refreshToken: activeUser.refreshToken || '',
           intervalMs: 60_000,
           sharingEnabled,
+          safeZones: nativeZonesPayload,
+          circlePhones: nativeCirclePhones,
+          memberUids: circleMemberExtraUids,
         });
       } catch {
         // Ignore token fetch errors while offline
@@ -883,10 +984,18 @@ export default function App() {
     };
 
     void syncNativeService(user);
+    const initialZoneState = getNativeSafeZoneState();
+    if (initialZoneState) {
+      setNativeZoneState(initialZoneState);
+    }
 
     const onReturnSync = () => {
       if (document.visibilityState === 'visible') {
         void syncNativeService(userRef.current);
+        const latestZoneState = getNativeSafeZoneState();
+        if (latestZoneState) {
+          setNativeZoneState(latestZoneState);
+        }
       }
     };
     document.addEventListener('visibilitychange', onReturnSync);
@@ -912,11 +1021,16 @@ export default function App() {
       setCurrentCoords(fix.coords);
     });
 
+    const unsubNativeZone = subscribeNativeZoneState((state) => {
+      setNativeZoneState(state);
+    });
+
     return () => {
       document.removeEventListener('visibilitychange', onReturnSync);
       window.removeEventListener('focus', onReturnSync);
       unsubToken();
       unsubNativeLoc();
+      unsubNativeZone();
     };
   }, [
     authReady,
@@ -927,7 +1041,11 @@ export default function App() {
     myDevice?.deviceId,
     myDevice?.displayName,
     myDevice?.deviceName,
+    myDevice?.roleLabel,
     userProfile?.displayName,
+    nativeZonesSignature,
+    nativeCirclePhonesKey,
+    circleMemberExtraUidsKey,
   ]);
 
   const activeAlerts = useMemo(() => {
@@ -1034,6 +1152,7 @@ export default function App() {
   useEffect(() => {
     circleRef.current = circle;
     myDeviceRef.current = myDevice;
+    devicesRef.current = devices;
     safeZonesRef.current = safeZones;
     extraMemberUidsRef.current = circleMemberExtraUids;
     userRef.current = user;
@@ -1176,6 +1295,222 @@ export default function App() {
     }
   }, [myDevice?.deviceId, myDevice?.sharingEnabled]);
 
+  const dispatchCircleSmsFallback = useCallback(
+    (params: {
+      kind: 'attention' | 'checkin' | 'zone_entry' | 'zone_exit';
+      senderName: string;
+      message: string;
+      lat: number;
+      lng: number;
+    }): {
+      attempted: boolean;
+      sentCount: number;
+      missingPhones: boolean;
+      permissionDenied: boolean;
+      error?: string;
+    } => {
+      if (!isRunningInsideNativeAndroidApk()) {
+        return {
+          attempted: false,
+          sentCount: 0,
+          missingPhones: false,
+          permissionDenied: false,
+        };
+      }
+      const activeDev = myDeviceRef.current;
+      const activeUsr = userRef.current;
+      const activeDevs = devicesRef.current;
+      const myId = activeDev?.deviceId || activeUsr?.uid;
+      const myPhone = sanitizePhoneNumber(activeDev?.phoneNumber ?? '');
+      const targetPhones = Array.from(
+        new Set(
+          activeDevs
+            .filter((d) => !d.isSimulated && d.deviceId !== myId)
+            .map((d) => sanitizePhoneNumber(d.phoneNumber ?? ''))
+            .filter((p) => Boolean(p) && p !== myPhone)
+        )
+      );
+      if (targetPhones.length === 0) {
+        return {
+          attempted: false,
+          sentCount: 0,
+          missingPhones: true,
+          permissionDenied: false,
+        };
+      }
+      if (!hasNativeSmsPermission()) {
+        requestNativeSmsPermission();
+        return {
+          attempted: false,
+          sentCount: 0,
+          missingPhones: false,
+          permissionDenied: true,
+        };
+      }
+      const mapUrl = buildGoogleMapsLocationUrl(params.lat, params.lng);
+      const smsBody =
+        params.kind === 'attention'
+          ? `[SF-SOCORRO] ${params.senderName}: ${params.message} Posição: ${mapUrl}`
+          : params.kind === 'zone_entry' || params.kind === 'zone_exit'
+            ? `[SF-ZONA] ${params.senderName}: ${params.message} Local: ${mapUrl}`
+            : `[SF-CHECKIN] ${params.senderName}: ${params.message} Local: ${mapUrl}`;
+      const res = sendNativeCircleSms({
+        phones: targetPhones,
+        message: smsBody,
+      });
+      return {
+        attempted: true,
+        sentCount: res.sentCount,
+        missingPhones: false,
+        permissionDenied: false,
+        error: res.ok ? undefined : res.error,
+      };
+    },
+    []
+  );
+
+  const evaluateWebSafeZones = useCallback(
+    (params: {
+      coords: LatLngLiteral;
+      accuracy: number;
+      circle: FamilyCircle;
+      device: FamilyDevice;
+      user: User;
+      zones: SafeZone[];
+    }): {
+      inSafeZone: boolean;
+      zoneNames: string[];
+      enteredZones: SafeZone[];
+      exitedZones: SafeZone[];
+    } => {
+      const { coords, accuracy, circle: activeCircle, device: activeDevice, user: activeUser, zones } = params;
+      if (zones.length === 0 && activeCircle.safeZoneIds.length > 0) {
+        // SafeZones are still loading from Firestore; avoid premature seeding or exit
+        return {
+          inSafeZone: inSafeZoneEconomyRef.current,
+          zoneNames: [],
+          enteredZones: [],
+          exitedZones: [],
+        };
+      }
+
+      const seedKey = `${activeCircle.circleId}_${activeDevice.deviceId}`;
+      const storageKey = `sf_zone_state_${seedKey}`;
+      let isInitialSeed = false;
+
+      if (zoneSeededKeyRef.current !== seedKey) {
+        const persisted = loadPersistedZoneIds(storageKey);
+        if (persisted !== null) {
+          lastZoneIdsRef.current = persisted;
+        } else {
+          lastZoneIdsRef.current = [];
+          isInitialSeed = true;
+        }
+        zoneSeededKeyRef.current = seedKey;
+      }
+
+      const evalResult = computeNextSafeZoneState({
+        position: coords,
+        accuracy,
+        zones,
+        previousZoneIds: lastZoneIdsRef.current,
+      });
+
+      lastZoneIdsRef.current = evalResult.nextZoneIds;
+      savePersistedZoneIds(storageKey, evalResult.nextZoneIds);
+
+      const zoneNames = evalResult.activeZones.map((z) => z.name);
+      const inSafeZone = evalResult.activeZones.length > 0;
+      setWebZoneEconomy({ inSafeZone, zoneNames });
+
+      if (
+        !isInitialSeed &&
+        !isResponsavelRole(activeDevice.roleLabel) &&
+        (evalResult.enteredZones.length > 0 || evalResult.exitedZones.length > 0)
+      ) {
+        for (const zone of evalResult.enteredZones) {
+          const message = `Entrou na zona segura: ${zone.name}`;
+          void createFamilyCheckIn({
+            user: activeUser,
+            circle: activeCircle,
+            device: { ...activeDevice, ...coords },
+            type: 'zone_entry',
+            message,
+            extraMemberUids: extraMemberUidsRef.current,
+          });
+          dispatchCircleSmsFallback({
+            kind: 'zone_entry',
+            senderName: activeDevice.displayName,
+            message,
+            lat: coords.lat,
+            lng: coords.lng,
+          });
+        }
+        for (const zone of evalResult.exitedZones) {
+          const message = `Saiu da zona segura: ${zone.name}`;
+          void createFamilyCheckIn({
+            user: activeUser,
+            circle: activeCircle,
+            device: { ...activeDevice, ...coords },
+            type: 'zone_exit',
+            message,
+            extraMemberUids: extraMemberUidsRef.current,
+          });
+          dispatchCircleSmsFallback({
+            kind: 'zone_exit',
+            senderName: activeDevice.displayName,
+            message,
+            lat: coords.lat,
+            lng: coords.lng,
+          });
+        }
+      }
+
+      return {
+        inSafeZone,
+        zoneNames,
+        enteredZones: isInitialSeed ? [] : evalResult.enteredZones,
+        exitedZones: isInitialSeed ? [] : evalResult.exitedZones,
+      };
+    },
+    [dispatchCircleSmsFallback]
+  );
+
+  // Immediately evaluate Safe Zone GPS economy when zones load or change (Web/PWA)
+  useEffect(() => {
+    if (nativeHandlesSafeZones || !sharingEnabled || leavingCircle || !circle || !myDevice) {
+      if (!sharingEnabled || !circle || leavingCircle) {
+        setWebZoneEconomy({ inSafeZone: false, zoneNames: [] });
+      }
+      return;
+    }
+    const coords =
+      latestWatchFixRef.current?.coords ??
+      currentCoords ??
+      (Number.isFinite(myDevice.lat) && Number.isFinite(myDevice.lng)
+        ? { lat: myDevice.lat, lng: myDevice.lng }
+        : null);
+    if (!coords) return;
+    evaluateWebSafeZones({
+      coords,
+      accuracy: latestWatchFixRef.current?.accuracy ?? myDevice.accuracy ?? 20,
+      circle,
+      device: myDevice,
+      user: user!,
+      zones: safeZones,
+    });
+  }, [
+    nativeHandlesSafeZones,
+    sharingEnabled,
+    leavingCircle,
+    circle?.circleId,
+    circle?.safeZoneIds.length,
+    myDevice?.deviceId,
+    myDevice?.roleLabel,
+    safeZones,
+    evaluateWebSafeZones,
+  ]);
+
   const pushGeoPosition = useCallback(
     async (
       coords: LatLngLiteral,
@@ -1194,16 +1529,85 @@ export default function App() {
 
       if (!activeCircle || !activeDevice || !activeUser) return false;
 
-      const now = Date.now();
-      const prev = lastPushRef.current;
-      const movedMeters = prev
-        ? calculateDistanceMeters(prev, coords)
-        : Infinity;
-
-      if (!force && prev && now - prev.at < 55_000) {
-        if (now - prev.at < 5000 || movedMeters < 10) {
+      if (nativeHandlesSafeZones) {
+        reportNativeLocationFix(coords.lat, coords.lng, accuracy);
+        const now = Date.now();
+        const prev = lastPushRef.current;
+        const movedMeters = prev
+          ? calculateDistanceMeters(prev, coords)
+          : Infinity;
+        if (!force && inSafeZoneEconomyRef.current) {
           return false;
         }
+        if (!force && prev && now - prev.at < 55_000) {
+          if (now - prev.at < 5000 || movedMeters < 10) {
+            return false;
+          }
+        }
+      } else {
+        const zoneEval = evaluateWebSafeZones({
+          coords,
+          accuracy,
+          circle: activeCircle,
+          device: activeDevice,
+          user: activeUser,
+          zones: activeZones,
+        });
+        const transitioned =
+          zoneEval.enteredZones.length > 0 || zoneEval.exitedZones.length > 0;
+
+        if (!force && !transitioned && zoneEval.inSafeZone) {
+          // GPS economy mode inside safe zone: skip periodic telemetry uploads
+          return false;
+        }
+
+        const now = Date.now();
+        const prev = lastPushRef.current;
+        const movedMeters = prev
+          ? calculateDistanceMeters(prev, coords)
+          : Infinity;
+
+        if (!force && !transitioned && prev && now - prev.at < 55_000) {
+          if (now - prev.at < 5000 || movedMeters < 10) {
+            return false;
+          }
+        }
+
+        const effectiveLabel = zoneEval.inSafeZone
+          ? `Na zona segura (${zoneEval.zoneNames.join(', ')}) · GPS em economia`
+          : sourceLabel;
+        const effectiveSpeed = zoneEval.inSafeZone ? 0 : speedKmh;
+
+        let batteryLevel = activeDevice.batteryLevel;
+        let isCharging = activeDevice.isCharging;
+        try {
+          const navWithBattery = navigator as Navigator & {
+            getBattery?: () => Promise<{ level: number; charging: boolean }>;
+          };
+          if (navWithBattery.getBattery) {
+            const bat = await navWithBattery.getBattery();
+            batteryLevel = Math.round(bat.level * 100);
+            isCharging = bat.charging;
+          }
+        } catch {
+          // Ignore battery API restrictions
+        }
+
+        await updateDeviceTelemetry({
+          circleId: activeCircle.circleId,
+          deviceId: activeDevice.deviceId,
+          lat: coords.lat,
+          lng: coords.lng,
+          accuracy,
+          batteryLevel,
+          isCharging,
+          speedKmh: effectiveSpeed,
+          movementState: effectiveSpeed >= 3 ? 'moving' : 'stationary',
+          addressLabel: effectiveLabel,
+          sharingEnabled: true,
+        });
+        lastPushRef.current = { at: Date.now(), ...coords };
+        return true;
       }
 
       let batteryLevel = activeDevice.batteryLevel;
@@ -1235,28 +1639,9 @@ export default function App() {
         sharingEnabled: true,
       });
       lastPushRef.current = { at: Date.now(), ...coords };
-
-      const matchedNow = getMatchingSafeZones(coords, activeZones);
-      const matchedIds = matchedNow.map((z) => z.zoneId);
-      const newlyEntered = matchedNow.filter(
-        (z) => !lastZoneIdsRef.current.includes(z.zoneId)
-      );
-      if (lastZoneIdsRef.current.length > 0 || matchedIds.length > 0) {
-        for (const zone of newlyEntered) {
-          void createFamilyCheckIn({
-            user: activeUser,
-            circle: activeCircle,
-            device: { ...activeDevice, ...coords },
-            type: 'zone_entry',
-            message: `Entrou na zona segura: ${zone.name}`,
-            extraMemberUids: extraMemberUidsRef.current,
-          });
-        }
-      }
-      lastZoneIdsRef.current = matchedIds;
       return true;
     },
-    []
+    [evaluateWebSafeZones, nativeHandlesSafeZones]
   );
 
   const showLocationReqNotice = useCallback((text: string) => {
@@ -1361,12 +1746,102 @@ export default function App() {
     [acquireSharedGeoFix, pushGeoPosition, showLocationReqNotice]
   );
 
-  // Multi-source Geolocation watcher + 1-minute heartbeat (GPS + Wi-Fi + Mobile Network)
+  // Multi-source Geolocation watcher + 1-minute heartbeat (auto-disabled inside Safe Zones!)
   const hasMyDevice = Boolean(myDevice);
   useEffect(() => {
     if (!sharingEnabled || leavingCircle || !hasMyDevice) {
       return;
     }
+    if (inSafeZoneEconomy) {
+      // Inside a Safe Zone: high-accuracy GPS hardware is OFF.
+      // On Native APK v8+, GeofencingClient + low-power native service detects exit automatically.
+      // On Browser/PWA, run only a lightweight network-only coarse check every 45s.
+      if (nativeHandlesSafeZones || !('geolocation' in navigator)) {
+        return;
+      }
+
+      let cancelled = false;
+      const checkCoarseExit = () => {
+        if (cancelled) return;
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            if (cancelled) return;
+            const coords = {
+              lat: pos.coords.latitude,
+              lng: pos.coords.longitude,
+            };
+            const accuracy = pos.coords.accuracy ?? 120;
+            const activeZones = safeZonesRef.current;
+            const activeIds = lastZoneIdsRef.current;
+            const stillNearAnyTrackedZone = activeZones.some((z) => {
+              if (!activeIds.includes(z.zoneId)) return false;
+              const dist = calculateDistanceMeters(coords, {
+                lat: z.lat,
+                lng: z.lng,
+              });
+              return dist <= getSafeZoneExitRadiusMeters(z.radiusMeters);
+            });
+            if (stillNearAnyTrackedZone || activeIds.length === 0) {
+              return;
+            }
+            const minZoneRadius = activeZones
+              .filter((z) => activeIds.includes(z.zoneId))
+              .reduce((min, z) => Math.min(min, z.radiusMeters), 250);
+            const accLimit = Math.max(150, minZoneRadius * 0.85);
+            if (accuracy > accLimit) {
+              // Coarse tower fix jumped outside; confirm once with fresh GPS before exiting economy
+              void acquireSharedGeoFix(true).then((confirmed) => {
+                if (cancelled || !confirmed) return;
+                void pushGeoPosition(
+                  confirmed.coords,
+                  confirmed.accuracy,
+                  confirmed.speedKmh,
+                  'GPS reativado ao sair da zona segura',
+                  false
+                );
+              });
+            } else {
+              void pushGeoPosition(
+                coords,
+                accuracy,
+                pos.coords.speed && pos.coords.speed > 0
+                  ? Math.round(pos.coords.speed * 3.6)
+                  : 0,
+                'GPS reativado ao sair da zona segura',
+                false
+              );
+            }
+          },
+          () => {
+            // Ignore transient network geolocation timeouts while in economy mode
+          },
+          {
+            enableHighAccuracy: false,
+            maximumAge: 30_000,
+            timeout: 10_000,
+          }
+        );
+      };
+
+      const coarseTimer = window.setInterval(checkCoarseExit, 45_000);
+      const onWakeCoarse = () => {
+        if (document.visibilityState === 'visible') {
+          checkCoarseExit();
+        }
+      };
+      document.addEventListener('visibilitychange', onWakeCoarse);
+      window.addEventListener('focus', onWakeCoarse);
+      window.addEventListener('online', onWakeCoarse);
+
+      return () => {
+        cancelled = true;
+        window.clearInterval(coarseTimer);
+        document.removeEventListener('visibilitychange', onWakeCoarse);
+        window.removeEventListener('focus', onWakeCoarse);
+        window.removeEventListener('online', onWakeCoarse);
+      };
+    }
+
     if (!('geolocation' in navigator)) {
       setGpsError('Geolocalização não suportada neste navegador.');
       return;
@@ -1498,6 +1973,8 @@ export default function App() {
   }, [
     sharingEnabled,
     leavingCircle,
+    inSafeZoneEconomy,
+    nativeHandlesSafeZones,
     circle?.circleId,
     user?.uid,
     hasMyDevice,
@@ -1670,75 +2147,6 @@ export default function App() {
       setLeavingCircle(false);
     }
   };
-
-  const dispatchCircleSmsFallback = useCallback(
-    (params: {
-      kind: 'attention' | 'checkin';
-      senderName: string;
-      message: string;
-      lat: number;
-      lng: number;
-    }): {
-      attempted: boolean;
-      sentCount: number;
-      missingPhones: boolean;
-      permissionDenied: boolean;
-      error?: string;
-    } => {
-      if (!isRunningInsideNativeAndroidApk()) {
-        return {
-          attempted: false,
-          sentCount: 0,
-          missingPhones: false,
-          permissionDenied: false,
-        };
-      }
-      const myId = myDevice?.deviceId || user?.uid;
-      const myPhone = sanitizePhoneNumber(myDevice?.phoneNumber ?? '');
-      const targetPhones = Array.from(
-        new Set(
-          devices
-            .filter((d) => !d.isSimulated && d.deviceId !== myId)
-            .map((d) => sanitizePhoneNumber(d.phoneNumber ?? ''))
-            .filter((p) => Boolean(p) && p !== myPhone)
-        )
-      );
-      if (targetPhones.length === 0) {
-        return {
-          attempted: false,
-          sentCount: 0,
-          missingPhones: true,
-          permissionDenied: false,
-        };
-      }
-      if (!hasNativeSmsPermission()) {
-        requestNativeSmsPermission();
-        return {
-          attempted: false,
-          sentCount: 0,
-          missingPhones: false,
-          permissionDenied: true,
-        };
-      }
-      const mapUrl = buildGoogleMapsLocationUrl(params.lat, params.lng);
-      const smsBody =
-        params.kind === 'attention'
-          ? `[SF-SOCORRO] ${params.senderName}: ${params.message} Posição: ${mapUrl}`
-          : `[SF-CHECKIN] ${params.senderName}: ${params.message} Local: ${mapUrl}`;
-      const res = sendNativeCircleSms({
-        phones: targetPhones,
-        message: smsBody,
-      });
-      return {
-        attempted: true,
-        sentCount: res.sentCount,
-        missingPhones: false,
-        permissionDenied: false,
-        error: res.ok ? undefined : res.error,
-      };
-    },
-    [devices, myDevice?.deviceId, myDevice?.phoneNumber, user?.uid]
-  );
 
   const sendStandardCheckInNow = async () => {
     if (quickCheckInBusy) return;
@@ -2464,7 +2872,8 @@ export default function App() {
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    {latestCheckInNotice.type === 'zone_entry'
+                    {latestCheckInNotice.type === 'zone_entry' ||
+                    latestCheckInNotice.type === 'zone_exit'
                       ? `Zona Segura · ${latestCheckInNotice.memberName}`
                       : `Check-in · ${latestCheckInNotice.memberName}`}
                   </span>
@@ -2631,6 +3040,8 @@ export default function App() {
                     setNotifGuideOpen(true);
                   }}
                   quotaExceeded={quotaExceeded}
+                  inSafeZoneEconomy={inSafeZoneEconomy}
+                  activeSafeZoneNames={activeSafeZoneNames}
                 />
               )}
             </div>

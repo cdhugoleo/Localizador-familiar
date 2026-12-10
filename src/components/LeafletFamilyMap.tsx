@@ -541,7 +541,7 @@ export const LeafletFamilyMap: React.FC<LeafletFamilyMapProps> = ({
                   <Shield className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
                   <span className="truncate">
                     {matchingZones.length > 0
-                      ? `Na zona: ${matchingZones.map((z) => z.name).join(', ')}`
+                      ? `Na zona: ${matchingZones.map((z) => z.name).join(', ')} · GPS em economia`
                       : 'Fora das zonas seguras'}
                   </span>
                 </div>

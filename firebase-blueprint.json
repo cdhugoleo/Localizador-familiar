@@ -384,7 +384,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["checkin", "attention", "zone_entry", "location_request"]
+          "enum": ["checkin", "attention", "zone_entry", "zone_exit", "location_request"]
         },
         "targetDeviceId": {
           "type": "string",
